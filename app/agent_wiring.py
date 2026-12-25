@@ -110,9 +110,21 @@ from services.agent_service.cleanup import CleanupService, DaoCleanupJobStore
 from services.agent_service.cleanup_execution import CleanupExecutionService
 from services.agent_service.cleanup_native import NativeCleanupExecutor
 from services.agent_service.cleanup_ports import DaoCleanupAdmissionFacts, DaoNativeVerification, DbosDeletionClient
-from services.agent_service.delivery import WindowsManagedFileStore, _snapshot
+from services.agent_service.delivery import (
+    DeliveryFileError,
+    DeliveryUnknownError,
+    StagedFile,
+    WindowsManagedFileStore,
+    _snapshot,
+)
 from services.agent_service.delivery_render import render_delivery
-from services.agent_service.delivery_service import DeliveryCommandService, DeliveryContext
+from services.agent_service.delivery_service import (
+    DeliveryCommandService,
+    DeliveryContext,
+    _ManifestBase,
+    _stage_name_hint,
+    _utc_now,
+)
 from services.agent_service.dynamic_table import (
     DynamicTableError,
     TableColumn,
@@ -1674,7 +1686,11 @@ class DeliveryExportResult:
 
 @dataclass(frozen=True, slots=True)
 class CustomTableExportResult:
-    """自定义列横评导出结果（ADR-0021 Phase 2B；同步文件已发布的事实）。"""
+    """自定义列横评导出结果（ADR-0021 Phase 2B；同步文件已发布的事实）。
+
+    ``source_state`` 为本次导出前新鲜核定的原成果来源状态：工作簿只承载横评行，
+    来源事实由调用方如实呈现（R21，不把未核/受限状态当成「无问题」）。
+    """
 
     target_path: str
     format: str
@@ -1682,6 +1698,7 @@ class CustomTableExportResult:
     column_keys: tuple[str, ...]
     byte_count: int
     digest: str
+    source_state: str
 
 
 def _object_rows_from_payload(payload: Any) -> list[dict[str, Any]]:
@@ -1779,40 +1796,27 @@ def _coerce_column_value(value: Any, value_type: str) -> Any:
     return str(value)
 
 
-def _write_custom_table_atomic(
-    spec: TableSpec,
-    rows: Sequence[Mapping[str, Any]],
-    path: Path,
-    *,
-    expected_existing: bool,
-    expected_digest: str | None,
-    expected_volume_serial: int | None,
-    expected_file_id: int | None,
-) -> bytes:
-    """发布前复核目标事实并以临时文件原子替换（E3 覆盖确认；失败不截断旧文件）。"""
+#: 目标/确认类拒绝：目标已变或确认失效，重新确认后可重试（属输入问题，不是 IO 故障）。
+_CUSTOM_TABLE_TARGET_ERRORS: Final = frozenset(
+    {
+        "delivery_confirmation_identity_missing",
+        "delivery_stage_not_same_volume",
+        "delivery_target_changed",
+        "delivery_target_parent_changed",
+        "delivery_target_reparse",
+    }
+)
 
-    current = _snapshot(path)
-    if bool(current.is_reparse_point) or bool(current.parent_is_reparse_point):
-        raise OSError("target cannot be a reparse point")
-    if bool(current.exists) != expected_existing:
-        raise OSError("target changed before custom table publish")
-    if expected_existing and (
-        current.digest != expected_digest
-        or current.volume_serial != expected_volume_serial
-        or current.file_id != expected_file_id
-    ):
-        raise OSError("target is not the file confirmed by the user")
-    data = export_table_xlsx(spec, rows)
-    staged = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    try:
-        staged.write_bytes(data)
-        os.replace(staged, path)
-    finally:
-        try:
-            staged.unlink(missing_ok=True)
-        except OSError:
-            pass
-    return data
+
+def _custom_table_file_error(exc: DeliveryFileError) -> AgentServiceError:
+    """文件库拒绝 → 服务错误：目标/确认类属输入问题，其余按本地 IO 失败。"""
+
+    code = (
+        AgentErrorCode.INPUT_INVALID
+        if exc.code in _CUSTOM_TABLE_TARGET_ERRORS
+        else AgentErrorCode.PERSISTENCE_UNAVAILABLE
+    )
+    return AgentServiceError(code, f"custom table publish failed: {exc.code}", "artifact-custom-table")
 
 
 def _xlsx_field_preview(fields: tuple[DeliveryField, ...]) -> str:
@@ -2043,8 +2047,11 @@ class AgentArtifactDelivery:
           前缀加前缀、重名加序号），中文/大写/括号等合法业务表头不因键约束失败；
         - 每列按整列扫描收敛类型（全数值取数值、其余转文本），缺失值保持 ``None``；
         - 缺失值保持 ``None`` → 空单元格（R21，不填 0/空串）；
-        - 目标已存在时必须携带用户确认过的 digest/volume/file 事实，发布前复核并以
-          临时文件原子替换（E3 覆盖确认，失败不截断旧文件）；
+        - 目标已存在时必须携带用户确认过的 digest/volume/file 事实（E3 覆盖确认）；
+          渲染字节交 ``WindowsManagedFileStore.stage`` + ``publish``（独占句柄、
+          reparse / ``st_ino==0`` 拦截、暂存回读与发布后摘要复核），不再裸写后替换；
+        - 导出前新鲜核定 ``read.source_ref_states``，逐阶段落 ``DeliveryManifest``
+          审计；``available`` 以外的状态如实记录，不静默当成「无问题」（R21）；
         - ``export_table_xlsx`` 为同步阻塞调用，统一经 ``ThreadPoolManager(TaskType.IO)``
           执行（R16）。
         """
@@ -2147,29 +2154,52 @@ class AgentArtifactDelivery:
                 "custom table target changed since confirmation",
                 "artifact-custom-table",
             )
-        try:
-            data = await self._run_blocking(
-                _write_custom_table_atomic,
-                spec,
-                projected_rows,
-                path,
-                expected_existing=expected_existing,
-                expected_digest=expected_digest,
-                expected_volume_serial=expected_volume_serial,
-                expected_file_id=expected_file_id,
-            )
-        except DynamicTableError as exc:
-            raise AgentServiceError(
-                AgentErrorCode.INPUT_INVALID,
-                "custom table rows do not satisfy the column contract",
-                "artifact-custom-table",
-            ) from exc
-        except OSError as exc:
-            raise AgentServiceError(
-                AgentErrorCode.PERSISTENCE_UNAVAILABLE,
-                "custom table publish failed",
-                "artifact-custom-table",
-            ) from exc
+        # R21：导出前新鲜核定原成果引用的来源状态；旧成果的「保存时可用」只能记
+        # unknown，不把历史允许导出冒充当次可交付。
+        source_state = await self._fresh_custom_table_source_state(
+            artifact_id=artifact_id,
+            artifact_version=artifact_version,
+            execution_id=execution_id,
+            round_id=round_id,
+        )
+        target = DeliveryTarget(
+            target_path=path_text,
+            expected_existing=expected_existing,
+            expected_existing_digest=expected_digest,
+            overwrite_confirmed=expected_existing,
+            expected_volume_serial=expected_volume_serial,
+            expected_file_id=expected_file_id,
+        )
+        # 交付审计需要 operation 行（阶段 CAS 的前提，与普通导出同一契约）。
+        command_id = stable_id(
+            "ui-custom-table-export",
+            [self._user_scope, artifact_id, str(artifact_version), path_text, uuid.uuid4().hex],
+        )
+        operation_id = stable_id("delivery-operation", [self._user_scope, command_id])
+        await self._dao.ensure_model_operation(
+            user_scope=self._user_scope,
+            operation_id=operation_id,
+            execution_id=execution_id,
+            round_id=round_id,
+            node_id=stable_id("delivery-node", [self._user_scope, artifact_id, str(artifact_version), "custom-table"]),
+        )
+        data = await self._publish_custom_table(
+            spec=spec,
+            rows=projected_rows,
+            target=target,
+            artifact_id=artifact_id,
+            artifact_version=artifact_version,
+            artifact_digest=read.result_digest,
+            command=CommandRef(
+                user_scope=self._user_scope,
+                source_module=_ARTIFACT_DELIVERY_SOURCE_MODULE,
+                business_request_id=operation_id,
+                command_id=command_id,
+                expected_revision=0,
+            ),
+            operation_id=operation_id,
+            source_state=source_state,
+        )
         return CustomTableExportResult(
             target_path=path_text,
             format="xlsx",
@@ -2177,7 +2207,266 @@ class AgentArtifactDelivery:
             column_keys=requested,
             byte_count=len(data),
             digest=hashlib.sha256(data).hexdigest(),
+            source_state=source_state,
         )
+
+    async def _fresh_custom_table_source_state(
+        self,
+        *,
+        artifact_id: str,
+        artifact_version: int,
+        execution_id: str,
+        round_id: str,
+    ) -> str:
+        """本次导出前新鲜核定来源状态（逐项聚合；旧成果 ``available`` 退回 ``unknown``）。"""
+
+        fresh = await self._dao.read_artifact(
+            ArtifactReadQuery(
+                artifact_id=artifact_id,
+                artifact_version=artifact_version,
+                execution_id=execution_id,
+                round_id=round_id,
+                limit=1,
+            ),
+            user_scope=self._user_scope,
+        )
+        states = tuple(fresh.source_ref_states)
+        if states:
+            return aggregate_delivery_source_state(states)
+        saved = canonical_delivery_source_state(fresh.source_available_state)
+        return "unknown" if saved == "available" else saved
+
+    async def _publish_custom_table(
+        self,
+        *,
+        spec: TableSpec,
+        rows: Sequence[Mapping[str, Any]],
+        target: DeliveryTarget,
+        artifact_id: str,
+        artifact_version: int,
+        artifact_digest: str,
+        command: CommandRef,
+        operation_id: str,
+        source_state: str,
+    ) -> bytes:
+        """渲染 → 暂存 → 校验 → 认领 → 发布，每步落 ``DeliveryManifest`` 阶段审计。
+
+        文件落盘只经 ``WindowsManagedFileStore``：独占句柄核验目标、reparse 与
+        ``st_ino==0`` 卷拦截、暂存回读与发布后摘要复核，均不在事件循环上执行。
+        """
+
+        draft = ArtifactDeliveryCommand(
+            command=command,
+            artifact_id=artifact_id,
+            artifact_version=artifact_version,
+            format="xlsx",
+            format_rule_version=DELIVERY_FORMAT_RULE_VERSION,
+            delivery_id="",
+            target=target,
+            expected_delivery_revision=0,
+        )
+        delivery_command = replace(draft, delivery_id=derive_delivery_id(draft))
+        base = _ManifestBase(
+            delivery_id=delivery_command.delivery_id,
+            command=delivery_command.command,
+            artifact_id=artifact_id,
+            artifact_version=artifact_version,
+            artifact_digest=artifact_digest,
+            format="xlsx",
+            format_rule_version=DELIVERY_FORMAT_RULE_VERSION,
+            target=target,
+        )
+        revision = await self._save_custom_table_phase(
+            base,
+            operation_id=operation_id,
+            phase="manifest_saved",
+            source_state=source_state,
+            expected_revision=0,
+        )
+        try:
+            data = await self._run_blocking(export_table_xlsx, spec, rows)
+        except DynamicTableError as exc:
+            raise AgentServiceError(
+                AgentErrorCode.INPUT_INVALID,
+                "custom table rows do not satisfy the column contract",
+                "artifact-custom-table",
+            ) from exc
+        digest = hashlib.sha256(data).hexdigest()
+        size = len(data)
+        try:
+            staged = await self._run_blocking(
+                self._store.stage,
+                target=target,
+                content=data,
+                expected_digest=digest,
+                name_hint=_stage_name_hint(base.delivery_id),
+            )
+        except DeliveryFileError as exc:
+            raise _custom_table_file_error(exc) from exc
+        except OSError as exc:
+            raise AgentServiceError(
+                AgentErrorCode.PERSISTENCE_UNAVAILABLE,
+                "custom table staging failed",
+                "artifact-custom-table",
+            ) from exc
+        try:
+            revision = await self._save_custom_table_phase(
+                base,
+                operation_id=operation_id,
+                phase="staged",
+                source_state=source_state,
+                expected_revision=revision,
+                output_digest=digest,
+                output_bytes=size,
+                staged=staged,
+            )
+            await self._verify_custom_table_staged(target=target, staged=staged)
+            for phase in ("validated", "publish_claimed"):
+                revision = await self._save_custom_table_phase(
+                    base,
+                    operation_id=operation_id,
+                    phase=phase,
+                    source_state=source_state,
+                    expected_revision=revision,
+                    output_digest=digest,
+                    output_bytes=size,
+                    staged=staged,
+                )
+        except DeliveryFileError as exc:
+            await self._discard_custom_table(staged)
+            raise _custom_table_file_error(exc) from exc
+        except AgentServiceError:
+            # 阶段事实未落库：本交付暂存无引用，清理后原样上抛，不进入发布。
+            await self._discard_custom_table(staged)
+            raise
+        try:
+            await self._run_blocking(self._store.publish, target=target, staged=staged)
+        except DeliveryUnknownError as exc:
+            await self._mark_custom_table_unknown(
+                base,
+                operation_id=operation_id,
+                source_state=source_state,
+                digest=digest,
+                size=size,
+                staged=staged,
+                error_code=exc.code,
+                expected_revision=revision,
+            )
+            raise AgentServiceError(
+                AgentErrorCode.OPERATION_UNKNOWN,
+                f"custom table publish effect is unknown: {exc.code}",
+                "artifact-custom-table",
+            ) from exc
+        except DeliveryFileError as exc:
+            await self._discard_custom_table(staged)
+            raise _custom_table_file_error(exc) from exc
+        except OSError as exc:
+            await self._mark_custom_table_unknown(
+                base,
+                operation_id=operation_id,
+                source_state=source_state,
+                digest=digest,
+                size=size,
+                staged=staged,
+                error_code="delivery_local_io_error",
+                expected_revision=revision,
+            )
+            raise AgentServiceError(
+                AgentErrorCode.OPERATION_UNKNOWN,
+                "custom table publish effect is unknown",
+                "artifact-custom-table",
+            ) from exc
+        try:
+            await self._save_custom_table_phase(
+                base,
+                operation_id=operation_id,
+                phase="published_confirmed",
+                source_state=source_state,
+                expected_revision=revision,
+                output_digest=digest,
+                output_bytes=size,
+            )
+        except AgentServiceError as exc:
+            # 文件已发布但回执未落库：只能如实报 unknown（不重试、不报成功）。
+            raise AgentServiceError(
+                AgentErrorCode.OPERATION_UNKNOWN,
+                "custom table published but the delivery receipt could not be saved",
+                "artifact-custom-table",
+            ) from exc
+        return data
+
+    async def _verify_custom_table_staged(self, *, target: DeliveryTarget, staged: StagedFile) -> None:
+        """按原暂存回执复核暂存身份与摘要（发布前最后一道事实核对）。"""
+
+        recovery = await self._run_blocking(self._store.inspect_publish, target=target, staged=staged)
+        if recovery.staged_state != "match":
+            raise DeliveryFileError("delivery_stage_changed", "staged content changed before publish")
+
+    async def _save_custom_table_phase(
+        self,
+        base: _ManifestBase,
+        *,
+        operation_id: str,
+        phase: str,
+        source_state: str,
+        expected_revision: int,
+        output_digest: str | None = None,
+        output_bytes: int | None = None,
+        staged: StagedFile | None = None,
+        error_code: str | None = None,
+    ) -> int:
+        """落一阶段交付审计（``DeliveryManifest`` CAS）；返回新 revision。"""
+
+        receipt = await self._dao.save_delivery_phase(
+            user_scope=self._user_scope,
+            operation_id=operation_id,
+            expected_revision=expected_revision,
+            manifest=base.build(
+                phase=phase,
+                source_state=source_state,
+                verified_at=_utc_now(),
+                output_digest=output_digest,
+                output_bytes=output_bytes,
+                staged_path=None if staged is None else str(staged.path),
+                error_code=error_code,
+                staged_identity=None if staged is None else (staged.volume_serial, staged.file_id),
+            ),
+        )
+        return int(receipt.revision)
+
+    async def _mark_custom_table_unknown(
+        self,
+        base: _ManifestBase,
+        *,
+        operation_id: str,
+        source_state: str,
+        digest: str,
+        size: int,
+        staged: StagedFile,
+        error_code: str,
+        expected_revision: int,
+    ) -> None:
+        """发布效果无法确证：落 ``unknown`` 并保留暂存事实（不盲删、不报成功）。"""
+
+        await self._save_custom_table_phase(
+            base,
+            operation_id=operation_id,
+            phase="unknown",
+            source_state=source_state,
+            expected_revision=expected_revision,
+            output_digest=digest,
+            output_bytes=size,
+            staged=staged,
+            error_code=error_code,
+        )
+
+    async def _discard_custom_table(self, staged: StagedFile) -> bool:
+        """只清本交付可确证的暂存文件；清理失败不掩盖原结果。"""
+
+        try:
+            return await self._run_blocking(self._store.cancel, staged)
+        except OSError:
+            return False
 
     async def _read_complete(
         self,
@@ -2242,7 +2531,11 @@ class AgentArtifactDelivery:
 
         from utils.thread_pool import TaskType, ThreadPoolManager
 
-        task_type = TaskType.CPU if func is render_delivery or func is build_delivery_fields else TaskType.IO
+        task_type = (
+            TaskType.CPU
+            if func is render_delivery or func is build_delivery_fields or func is export_table_xlsx
+            else TaskType.IO
+        )
         return await ThreadPoolManager().run_async(task_type, func, *args, **kwargs)
 
 

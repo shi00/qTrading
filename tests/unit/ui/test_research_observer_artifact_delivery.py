@@ -7,7 +7,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -23,7 +25,17 @@ from app.agent_wiring import (
     _build_artifact_delivery,
     _xlsx_field_preview,
 )
-from core.agent_types import AgentServiceError, AgentValidationError, DeliveryField
+from core.agent_types import (
+    AgentErrorCode,
+    AgentServiceError,
+    AgentValidationError,
+    ArtifactSourceState,
+    DeliveryField,
+    DeliveryTarget,
+    SourceKind,
+)
+from services.agent_service import delivery as delivery_module
+from services.agent_service.delivery import DeliveryUnknownError, StagedFile, WindowsManagedFileStore
 from ui.i18n import I18n
 from ui.viewmodels.research_observer_view_model import (
     ARTIFACT_COPY_CLIPBOARD_FAILED_KEY,
@@ -748,6 +760,8 @@ class _FakeDao:
         self._states = states
         self.queries: list[Any] = []
         self.operations: list[dict[str, Any]] = []
+        self.manifests: list[Any] = []
+        self.revision = 0
 
     async def read_artifact(self, query: Any, *, user_scope: str) -> Any:
         self.queries.append(query)
@@ -759,8 +773,29 @@ class _FakeDao:
         self.operations.append(kwargs)
         return True
 
+    async def save_delivery_phase(
+        self, *, user_scope: str, operation_id: str, expected_revision: int, manifest: Any
+    ) -> Any:
+        # 阶段 CAS 语义：revision 单调，调用方不得跳版或并发重放。
+        assert expected_revision == self.revision
+        self.revision += 1
+        self.manifests.append(manifest)
+        return SimpleNamespace(
+            delivery_id=manifest.delivery_id,
+            operation_id=operation_id,
+            phase=manifest.phase,
+            revision=self.revision,
+        )
 
-def _read(*, body_text: str = "正文", next_cursor: str | None = None, result_payload: Any = None) -> Any:
+
+def _read(
+    *,
+    body_text: str = "正文",
+    next_cursor: str | None = None,
+    result_payload: Any = None,
+    source_ref_states: tuple[Any, ...] = (),
+    source_available_state: str = "unknown",
+) -> Any:
     return SimpleNamespace(
         artifact_id="a-1",
         artifact_version=1,
@@ -769,14 +804,15 @@ def _read(*, body_text: str = "正文", next_cursor: str | None = None, result_p
         body_text=body_text,
         body_available=True,
         next_cursor=next_cursor,
-        source_ref_states=(),
+        source_ref_states=source_ref_states,
+        source_available_state=source_available_state,
         result_digest="a" * 64,
         result_payload=result_payload if result_payload is not None else {},
     )
 
 
-def _rows_read(rows: list[dict[str, Any]]) -> Any:
-    return _read(result_payload={"output": {"object_rows": rows}})
+def _rows_read(rows: list[dict[str, Any]], **kwargs: Any) -> Any:
+    return _read(result_payload={"output": {"object_rows": rows}}, **kwargs)
 
 
 def _custom_table_kwargs(target: Path, **overrides: Any) -> dict[str, Any]:
@@ -796,6 +832,17 @@ def _custom_table_kwargs(target: Path, **overrides: Any) -> dict[str, Any]:
     return kwargs
 
 
+def _allow_portable_targets(monkeypatch: pytest.MonkeyPatch) -> None:
+    """放行 tmp_path 作为交付目标（路径策略只接受 Windows 盘符规范路径）。
+
+    本组用例验证的是落盘与审计事实；文件库内部仍按真实句柄/卷身份/摘要核验，
+    唯一的放宽是「路径字符串策略」，故两个模块的校验同时放行。
+    """
+
+    monkeypatch.setattr(agent_wiring, "validate_delivery_target_path", lambda text: str(text))
+    monkeypatch.setattr(delivery_module, "validate_delivery_target_path", lambda text: str(text))
+
+
 def test_export_custom_table_publishes_rows_and_infers_column_types(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -807,7 +854,7 @@ def test_export_custom_table_publishes_rows_and_infers_column_types(
         return b"xlsx-bytes"
 
     monkeypatch.setattr(agent_wiring, "export_table_xlsx", _export)
-    monkeypatch.setattr(agent_wiring, "validate_delivery_target_path", lambda text: str(text))
+    _allow_portable_targets(monkeypatch)
     target = tmp_path / "cross.xlsx"
     dao = _FakeDao(
         [
@@ -819,7 +866,7 @@ def test_export_custom_table_publishes_rows_and_infers_column_types(
             )
         ]
     )
-    adapter = AgentArtifactDelivery(dao=dao, user_scope="u", store=object())
+    adapter = AgentArtifactDelivery(dao=dao, user_scope="u", store=WindowsManagedFileStore())
 
     result = asyncio.run(adapter.export_custom_table(**_custom_table_kwargs(target)))
 
@@ -847,7 +894,7 @@ def test_export_custom_table_normalizes_unsafe_keys_and_keeps_headers(
         return b"xlsx-bytes"
 
     monkeypatch.setattr(agent_wiring, "export_table_xlsx", _export)
-    monkeypatch.setattr(agent_wiring, "validate_delivery_target_path", lambda text: str(text))
+    _allow_portable_targets(monkeypatch)
     target = tmp_path / "cross.xlsx"
     dao = _FakeDao(
         [
@@ -859,7 +906,7 @@ def test_export_custom_table_normalizes_unsafe_keys_and_keeps_headers(
             )
         ]
     )
-    adapter = AgentArtifactDelivery(dao=dao, user_scope="u", store=object())
+    adapter = AgentArtifactDelivery(dao=dao, user_scope="u", store=WindowsManagedFileStore())
 
     result = asyncio.run(adapter.export_custom_table(**_custom_table_kwargs(target)))
 
@@ -899,7 +946,7 @@ def test_export_custom_table_writes_real_xlsx_with_chinese_headers(
 
     # 目标路径校验只接受 Windows 规范路径；本用例只验证 xlsx 落盘，不验证路径策略，
     # 故放行 tmp_path（Linux CI 为 POSIX 路径）。
-    monkeypatch.setattr(agent_wiring, "validate_delivery_target_path", lambda text: str(text))
+    _allow_portable_targets(monkeypatch)
     target = tmp_path / "real.xlsx"
     dao = _FakeDao(
         [
@@ -911,7 +958,7 @@ def test_export_custom_table_writes_real_xlsx_with_chinese_headers(
             )
         ]
     )
-    adapter = AgentArtifactDelivery(dao=dao, user_scope="u", store=object())
+    adapter = AgentArtifactDelivery(dao=dao, user_scope="u", store=WindowsManagedFileStore())
 
     result = asyncio.run(adapter.export_custom_table(**_custom_table_kwargs(target)))
 
@@ -928,13 +975,13 @@ def test_export_custom_table_writes_real_xlsx_with_chinese_headers(
 def test_export_custom_table_rejects_missing_rows_and_unknown_columns(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(agent_wiring, "validate_delivery_target_path", lambda text: str(text))
+    _allow_portable_targets(monkeypatch)
     adapter = AgentArtifactDelivery(dao=_FakeDao([_read(result_payload={})]), user_scope="u", store=object())
     with pytest.raises(AgentServiceError, match="object rows"):
         asyncio.run(adapter.export_custom_table(**_custom_table_kwargs(tmp_path / "a.xlsx")))
 
     adapter = AgentArtifactDelivery(
-        dao=_FakeDao([_rows_read([{"ts_code": "600000.SH"}])]), user_scope="u", store=object()
+        dao=_FakeDao([_rows_read([{"ts_code": "600000.SH"}])]), user_scope="u", store=WindowsManagedFileStore()
     )
     with pytest.raises(AgentServiceError, match="columns"):
         asyncio.run(adapter.export_custom_table(**_custom_table_kwargs(tmp_path / "b.xlsx", columns=("unknown",))))
@@ -942,13 +989,15 @@ def test_export_custom_table_rejects_missing_rows_and_unknown_columns(
 
 
 def test_export_custom_table_requires_overwrite_confirmation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(agent_wiring, "validate_delivery_target_path", lambda text: str(text))
+    _allow_portable_targets(monkeypatch)
     target = tmp_path / "existing.xlsx"
     target.write_bytes(b"old")
+    rows_read = _rows_read([{"ts_code": "600000.SH"}])
+    # 每次尝试先读成果行、再读来源状态（覆盖确认在读取之后判）。
     adapter = AgentArtifactDelivery(
-        dao=_SequenceDao([_rows_read([{"ts_code": "600000.SH"}]), _rows_read([{"ts_code": "600000.SH"}])]),
+        dao=_SequenceDao([rows_read, rows_read, rows_read, rows_read]),
         user_scope="u",
-        store=object(),
+        store=WindowsManagedFileStore(),
     )
 
     with pytest.raises(AgentServiceError, match="overwrite not confirmed"):
@@ -968,6 +1017,223 @@ def test_export_custom_table_requires_overwrite_confirmation(tmp_path: Path, mon
             )
         )
     assert target.read_bytes() == b"old"
+
+
+def test_export_custom_table_publishes_through_managed_store_with_delivery_audit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """落盘只经 stage/publish（独占句柄）；阶段审计按冻结顺序落 DeliveryManifest。"""
+
+    _allow_portable_targets(monkeypatch)
+    target = tmp_path / "audit.xlsx"
+    dao = _FakeDao([_rows_read([{"ts_code": "600000.SH", "score": 1.5}])])
+    adapter = AgentArtifactDelivery(dao=dao, user_scope="u", store=WindowsManagedFileStore())
+
+    result = asyncio.run(adapter.export_custom_table(**_custom_table_kwargs(target)))
+
+    content = target.read_bytes()
+    assert content[:2] == b"PK"
+    assert result.digest == hashlib.sha256(content).hexdigest()
+    assert [manifest.phase for manifest in dao.manifests] == [
+        "manifest_saved",
+        "staged",
+        "validated",
+        "publish_claimed",
+        "published_confirmed",
+    ]
+    assert {manifest.delivery_id for manifest in dao.manifests} == {dao.manifests[0].delivery_id}
+    assert dao.manifests[-1].output_digest == result.digest
+    assert dao.manifests[-1].output_bytes == len(content)
+    # 暂存句柄身份在中途阶段必填（中断后按原回执复核，不从表单重推）。
+    identities = {(manifest.staged_volume_serial, manifest.staged_file_id) for manifest in dao.manifests[1:4]}
+    assert len(identities) == 1
+    staged_volume_serial, staged_file_id = identities.pop()
+    assert staged_volume_serial is not None
+    assert staged_file_id not in (None, 0)
+    assert dao.manifests[-1].staged_path is None
+    assert dao.manifests[-1].error_code is None
+    # 无裸写残留：目录里只剩目标文件（暂存/备份已清理）。
+    assert [path.name for path in tmp_path.iterdir()] == ["audit.xlsx"]
+
+
+def test_export_custom_table_refuses_third_party_file_created_during_render(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """渲染窗口内目标名冒出第三方文件 → 暂存前即拒绝，第三方文件不被覆写。"""
+
+    _allow_portable_targets(monkeypatch)
+    target = tmp_path / "cross.xlsx"
+
+    def _export(spec: Any, rows: Any) -> bytes:
+        target.write_bytes(b"third-party")
+        return b"xlsx-bytes"
+
+    monkeypatch.setattr(agent_wiring, "export_table_xlsx", _export)
+    dao = _FakeDao([_rows_read([{"ts_code": "600000.SH"}])])
+    adapter = AgentArtifactDelivery(dao=dao, user_scope="u", store=WindowsManagedFileStore())
+
+    with pytest.raises(AgentServiceError) as excinfo:
+        asyncio.run(adapter.export_custom_table(**_custom_table_kwargs(target)))
+
+    assert excinfo.value.code is AgentErrorCode.INPUT_INVALID
+    assert "delivery_target_changed" in str(excinfo.value)
+    assert target.read_bytes() == b"third-party"
+    assert [path.name for path in tmp_path.iterdir()] == ["cross.xlsx"]
+    assert [manifest.phase for manifest in dao.manifests] == ["manifest_saved"]
+
+
+def test_export_custom_table_refuses_reparse_target(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """目标是重解析点（符号链接／junction）即拒绝，不写目标也不建暂存。"""
+
+    _allow_portable_targets(monkeypatch)
+    monkeypatch.setattr(
+        agent_wiring,
+        "_snapshot",
+        lambda path: SimpleNamespace(
+            exists=False,
+            digest=None,
+            volume_serial=None,
+            file_id=None,
+            is_reparse_point=True,
+            parent_is_reparse_point=False,
+        ),
+    )
+    target = tmp_path / "link.xlsx"
+    dao = _FakeDao([_rows_read([{"ts_code": "600000.SH"}])])
+    adapter = AgentArtifactDelivery(dao=dao, user_scope="u", store=WindowsManagedFileStore())
+
+    with pytest.raises(AgentServiceError, match="reparse point"):
+        asyncio.run(adapter.export_custom_table(**_custom_table_kwargs(target)))
+
+    assert not target.exists()
+    assert dao.manifests == []
+
+
+def test_export_custom_table_refuses_third_party_file_created_after_stage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """暂存后、发布前目标名被第三方占用 → 拒绝发布，第三方文件原样保留。"""
+
+    _allow_portable_targets(monkeypatch)
+    target = tmp_path / "cross.xlsx"
+
+    class _InjectingStore(WindowsManagedFileStore):
+        def inspect_publish(self, *, target: DeliveryTarget, staged: StagedFile) -> Any:
+            recovery = super().inspect_publish(target=target, staged=staged)
+            # 模拟「核对通过到真正发布之间」第三方在目标名上创建文件。
+            Path(target.target_path).write_bytes(b"third-party")
+            return recovery
+
+    dao = _FakeDao([_rows_read([{"ts_code": "600000.SH"}])])
+    adapter = AgentArtifactDelivery(dao=dao, user_scope="u", store=_InjectingStore())
+
+    with pytest.raises(AgentServiceError) as excinfo:
+        asyncio.run(adapter.export_custom_table(**_custom_table_kwargs(target)))
+
+    assert excinfo.value.code is AgentErrorCode.INPUT_INVALID
+    assert "delivery_target_changed" in str(excinfo.value)
+    assert target.read_bytes() == b"third-party"
+    # 暂存已清理（只删身份与摘要都对得上的本交付暂存）。
+    assert [path.name for path in tmp_path.iterdir()] == ["cross.xlsx"]
+    assert [manifest.phase for manifest in dao.manifests] == [
+        "manifest_saved",
+        "staged",
+        "validated",
+        "publish_claimed",
+    ]
+
+
+def test_export_custom_table_refuses_volume_without_file_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``st_ino==0`` 卷（FAT/exFAT/部分 SMB）无法证明归属 → 拒绝发布，不裸写目标。"""
+
+    _allow_portable_targets(monkeypatch)
+
+    def _no_identity(stat_result: os.stat_result) -> int:
+        raise delivery_module.DeliveryFileError(
+            "delivery_file_identity_unavailable", "target volume does not expose a stable file identity"
+        )
+
+    monkeypatch.setattr(delivery_module, "_file_identity", _no_identity)
+    target = tmp_path / "fat.xlsx"
+    dao = _FakeDao([_rows_read([{"ts_code": "600000.SH"}])])
+    adapter = AgentArtifactDelivery(dao=dao, user_scope="u", store=WindowsManagedFileStore())
+
+    with pytest.raises(AgentServiceError) as excinfo:
+        asyncio.run(adapter.export_custom_table(**_custom_table_kwargs(target)))
+
+    assert excinfo.value.code is AgentErrorCode.PERSISTENCE_UNAVAILABLE
+    assert "delivery_file_identity_unavailable" in str(excinfo.value)
+    assert not target.exists()
+    assert [manifest.phase for manifest in dao.manifests] == ["manifest_saved"]
+
+
+def test_export_custom_table_records_disabled_source_state_in_audit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """来源已禁用仍导出时，manifest 与结果如实记 disabled（R21：不静默当「无问题」）。"""
+
+    _allow_portable_targets(monkeypatch)
+    target = tmp_path / "disabled.xlsx"
+    states = (
+        ArtifactSourceState(
+            source_kind=SourceKind.BUSINESS_SNAPSHOT.value,
+            source_id="s-1",
+            source_version="1",
+            source_digest="b" * 64,
+            state="disabled",
+        ),
+    )
+    dao = _FakeDao([_rows_read([{"ts_code": "600000.SH"}])], states=states)
+    adapter = AgentArtifactDelivery(dao=dao, user_scope="u", store=WindowsManagedFileStore())
+
+    result = asyncio.run(adapter.export_custom_table(**_custom_table_kwargs(target)))
+
+    assert result.source_state == "disabled"
+    assert {manifest.source_state for manifest in dao.manifests} == {"disabled"}
+    assert target.exists()
+
+
+def test_export_custom_table_marks_saved_available_source_as_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """旧成果无逐项来源引用：保存时的 available 不能证明本次可交付，按 unknown 记（R21）。"""
+
+    _allow_portable_targets(monkeypatch)
+    target = tmp_path / "legacy.xlsx"
+    dao = _FakeDao([_rows_read([{"ts_code": "600000.SH"}])])
+    adapter = AgentArtifactDelivery(dao=dao, user_scope="u", store=WindowsManagedFileStore())
+
+    result = asyncio.run(adapter.export_custom_table(**_custom_table_kwargs(target)))
+
+    assert result.source_state == "unknown"
+    assert {manifest.source_state for manifest in dao.manifests} == {"unknown"}
+
+
+def test_export_custom_table_unknown_publish_is_recorded_and_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """发布效果无法确证：落 unknown 阶段并保留暂存事实，绝不报告成功。"""
+
+    _allow_portable_targets(monkeypatch)
+    target = tmp_path / "unknown.xlsx"
+
+    class _UnknownStore(WindowsManagedFileStore):
+        def publish(self, *, target: DeliveryTarget, staged: StagedFile) -> Any:
+            raise DeliveryUnknownError("delivery_publish_unverified", "publish effect cannot be verified")
+
+    dao = _FakeDao([_rows_read([{"ts_code": "600000.SH"}])])
+    adapter = AgentArtifactDelivery(dao=dao, user_scope="u", store=_UnknownStore())
+
+    with pytest.raises(AgentServiceError) as excinfo:
+        asyncio.run(adapter.export_custom_table(**_custom_table_kwargs(target)))
+
+    assert excinfo.value.code is AgentErrorCode.OPERATION_UNKNOWN
+    assert dao.manifests[-1].phase == "unknown"
+    assert dao.manifests[-1].error_code == "delivery_publish_unverified"
+    assert dao.manifests[-1].staged_path is not None
+    assert not target.exists()
 
 
 def test_adapter_preview_uses_full_body_and_reports_digest(monkeypatch: pytest.MonkeyPatch) -> None:
