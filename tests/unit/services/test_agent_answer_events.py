@@ -32,14 +32,54 @@ async def test_durable_token_resolves_through_engine(monkeypatch: pytest.MonkeyP
 
 
 async def test_durable_token_without_workflow_is_not_woken(monkeypatch: pytest.MonkeyPatch) -> None:
+    """引擎明确报 workflow 不存在：永久无等待者，按未投递收口（不变为可重试）。"""
+
     from dbos import error as dbos_error
 
-    async def _resolve(_token: str, _payload: Any) -> None:
-        raise dbos_error.DBOSException("workflow not found")
+    async def _resolve(token: str, _payload: Any) -> None:
+        raise dbos_error.DBOSNonExistentWorkflowError("workflow", token.rpartition(":")[0])
 
     monkeypatch.setattr("pydantic_ai.durable_exec.dbos.resolve_external_event", _resolve)
 
     assert await resolve_native_answer_event(_DURABLE_TOKEN, {"approve": False}) is False
+
+
+async def test_durable_token_user_error_is_not_woken(monkeypatch: pytest.MonkeyPatch) -> None:
+    """令牌非法 / 载荷不可序列化：没有可投递通道，按未投递收口。"""
+
+    async def _resolve(_token: str, _payload: Any) -> None:
+        raise UserError("payload cannot be serialized")
+
+    monkeypatch.setattr("pydantic_ai.durable_exec.dbos.resolve_external_event", _resolve)
+
+    assert await resolve_native_answer_event(_DURABLE_TOKEN, {"approve": True}) is False
+
+
+async def test_durable_transient_engine_failure_propagates(monkeypatch: pytest.MonkeyPatch) -> None:
+    """答复交付要求严格：引擎瞬态失败（通道状态未知）原样上抛，调用方保持未投递可重试。"""
+
+    from dbos import error as dbos_error
+
+    async def _resolve(_token: str, _payload: Any) -> None:
+        raise dbos_error.DBOSException("system database is unavailable")
+
+    monkeypatch.setattr("pydantic_ai.durable_exec.dbos.resolve_external_event", _resolve)
+
+    with pytest.raises(dbos_error.DBOSException, match="system database is unavailable"):
+        await resolve_native_answer_event(_DURABLE_TOKEN, {"approve": True}, raise_on_transient=True)
+
+
+async def test_durable_transient_engine_failure_is_lenient_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    """尽力通知路径（许可唤醒等，默认 lenient）：瞬态失败折算为未投递，不改变既有收口。"""
+
+    from dbos import error as dbos_error
+
+    async def _resolve(_token: str, _payload: Any) -> None:
+        raise dbos_error.DBOSException("system database is unavailable")
+
+    monkeypatch.setattr("pydantic_ai.durable_exec.dbos.resolve_external_event", _resolve)
+
+    assert await resolve_native_answer_event(_DURABLE_TOKEN, {"approve": True}) is False
 
 
 async def test_in_process_token_uses_process_resolver(monkeypatch: pytest.MonkeyPatch) -> None:

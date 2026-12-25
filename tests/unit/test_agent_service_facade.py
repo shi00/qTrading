@@ -1127,7 +1127,7 @@ class TestPendingAnswersAndDelivery:
         )
         captured: list[tuple[str, Any]] = []
 
-        async def _resolve(token: str, payload: Any) -> bool:
+        async def _resolve(token: str, payload: Any, *, raise_on_transient: bool = False) -> bool:
             captured.append((token, payload))
             return True
 
@@ -1158,7 +1158,7 @@ class TestPendingAnswersAndDelivery:
         )
         captured: list[tuple[str, Any]] = []
 
-        async def _resolve(token: str, payload: Any) -> bool:
+        async def _resolve(token: str, payload: Any, *, raise_on_transient: bool = False) -> bool:
             captured.append((token, payload))
             return True
 
@@ -1192,7 +1192,7 @@ class TestPendingAnswersAndDelivery:
         )
         captured: list[tuple[str, Any]] = []
 
-        async def _resolve(token: str, payload: Any) -> bool:
+        async def _resolve(token: str, payload: Any, *, raise_on_transient: bool = False) -> bool:
             captured.append((token, payload))
             return True
 
@@ -1259,6 +1259,205 @@ class TestPendingAnswersAndDelivery:
         assert excinfo.value.code is AgentErrorCode.INPUT_CONFLICT
         assert excinfo.value.sanitized_message == "not answerable"
         assert [call[0] for call in fake.calls] == ["read_answer_command", "consume_answer"]
+
+    @pytest.mark.asyncio
+    async def test_native_decision_wakes_before_marking_delivered(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """顺序：消费 → 唤醒 → 成功后才核定交付（投递事实不得先于唤醒）。"""
+        fake = _FakeDao()
+        fake.answer_command = _answer_command_fact(
+            decision_kind="tool_permission",
+            resume_token="token-1",
+            request_payload={"approve": True},
+        )
+        seen: list[list[str]] = []
+        strict: list[bool] = []
+
+        async def _resolve(token: str, payload: Any, *, raise_on_transient: bool = False) -> bool:
+            seen.append([call[0] for call in fake.calls])
+            strict.append(raise_on_transient)
+            return True
+
+        monkeypatch.setattr("services.agent_service.service.resolve_native_answer_event", _resolve)
+
+        outcome = await _service(fake).deliver_answer(AnswerDeliveryRequest(user_scope="u1", command_record_id="cmd-1"))
+
+        assert outcome.delivery_state is DeliveryState.DELIVERED
+        assert seen == [["read_answer_command", "consume_answer"]]
+        # 交付路径要求瞬态失败可见（不得把引擎未知折成「无通道」）。
+        assert strict == [True]
+        assert [call[0] for call in fake.calls] == [
+            "read_answer_command",
+            "consume_answer",
+            "mark_answer_delivered",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_native_transient_wake_failure_stays_not_delivered(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """引擎瞬态失败：保持 NOT_DELIVERED 可重试，不得先行核定已投递（R21）。"""
+        from dbos import error as dbos_error
+
+        fake = _FakeDao()
+        fake.answer_command = _answer_command_fact(
+            decision_kind="tool_permission",
+            resume_token="token-1",
+            request_payload={"approve": True},
+        )
+
+        async def _resolve(_token: str, _payload: Any, *, raise_on_transient: bool = False) -> bool:
+            raise dbos_error.DBOSException("system database is unavailable")
+
+        monkeypatch.setattr("services.agent_service.service.resolve_native_answer_event", _resolve)
+
+        outcome = await _service(fake).deliver_answer(AnswerDeliveryRequest(user_scope="u1", command_record_id="cmd-1"))
+
+        assert outcome.delivery_state is DeliveryState.NOT_DELIVERED
+        assert outcome.consumption_state is ConsumptionState.CONSUMED
+        assert outcome.reason is not None and outcome.reason.startswith("event_failed:")
+        assert all(call[0] != "mark_answer_delivered" for call in fake.calls)
+
+    @pytest.mark.asyncio
+    async def test_native_transient_failure_then_retry_marks_delivered(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """首次瞬态失败保持未投递；重试成功唤醒后才转 DELIVERED（不再被短路）。"""
+        from dbos import error as dbos_error
+
+        fake = _FakeDao()
+        fake.answer_command = _answer_command_fact(
+            decision_kind="tool_permission",
+            resume_token="token-1",
+            request_payload={"approve": True},
+        )
+        attempts: list[str] = []
+
+        async def _resolve(token: str, _payload: Any, *, raise_on_transient: bool = False) -> bool:
+            attempts.append(token)
+            if len(attempts) == 1:
+                raise dbos_error.DBOSException("transient engine failure")
+            return True
+
+        monkeypatch.setattr("services.agent_service.service.resolve_native_answer_event", _resolve)
+
+        service = _service(fake)
+        request = AnswerDeliveryRequest(user_scope="u1", command_record_id="cmd-1")
+        first = await service.deliver_answer(request)
+        second = await service.deliver_answer(request)
+
+        assert (first.delivery_state, second.delivery_state) == (DeliveryState.NOT_DELIVERED, DeliveryState.DELIVERED)
+        assert attempts == ["token-1", "token-1"]
+        assert [call[0] for call in fake.calls] == [
+            "read_answer_command",
+            "consume_answer",
+            "read_answer_command",
+            "consume_answer",
+            "mark_answer_delivered",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_native_wake_then_mark_failure_keeps_not_delivered(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """崩溃窗口：唤醒已送达但核定交付失败 → 保持未投递，重试按事件键幂等重发。"""
+        fake = _FakeDao()
+        fake.answer_command = _answer_command_fact(
+            decision_kind="tool_permission",
+            resume_token="token-1",
+            request_payload={"approve": True},
+        )
+        wakes: list[str] = []
+        marks: list[int] = []
+
+        async def _resolve(token: str, _payload: Any, *, raise_on_transient: bool = False) -> bool:
+            wakes.append(token)
+            return True
+
+        async def _mark(request: Any) -> Any:
+            marks.append(1)
+            if len(marks) == 1:
+                raise RuntimeError("delivery assertion lost connection")
+            return await original_mark(request)
+
+        original_mark = fake.mark_answer_delivered
+        monkeypatch.setattr("services.agent_service.service.resolve_native_answer_event", _resolve)
+        monkeypatch.setattr(fake, "mark_answer_delivered", _mark)
+
+        service = _service(fake)
+        request = AnswerDeliveryRequest(user_scope="u1", command_record_id="cmd-1")
+        with pytest.raises(RuntimeError) as excinfo:
+            await service.deliver_answer(request)
+        assert str(excinfo.value) == "delivery assertion lost connection"
+        assert wakes == ["token-1"]
+        assert [call[0] for call in fake.calls] == ["read_answer_command", "consume_answer"]
+
+        retried = await service.deliver_answer(request)
+
+        assert retried.delivery_state is DeliveryState.DELIVERED
+        assert wakes == ["token-1", "token-1"]
+        assert marks == [1, 1]
+
+    @pytest.mark.asyncio
+    async def test_native_concurrent_delivery_is_single_flight(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """同一命令并发投递：只唤醒一次、只核定一次，后来者报在途。"""
+        fake = _FakeDao()
+        fake.answer_command = _answer_command_fact(
+            decision_kind="tool_permission",
+            resume_token="token-1",
+            request_payload={"approve": True},
+        )
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        wakes: list[str] = []
+
+        async def _resolve(token: str, _payload: Any, *, raise_on_transient: bool = False) -> bool:
+            wakes.append(token)
+            entered.set()
+            await release.wait()
+            return True
+
+        monkeypatch.setattr("services.agent_service.service.resolve_native_answer_event", _resolve)
+
+        service = _service(fake)
+        request = AnswerDeliveryRequest(user_scope="u1", command_record_id="cmd-1")
+        first = asyncio.create_task(service.deliver_answer(request))
+        await entered.wait()
+        second = await service.deliver_answer(request)
+        release.set()
+        outcome = await first
+
+        assert second.reason == "delivery_in_flight"
+        assert second.delivery_state is DeliveryState.NOT_DELIVERED
+        assert wakes == ["token-1"]
+        assert [call[0] for call in fake.calls].count("mark_answer_delivered") == 1
+        assert outcome.delivery_state is DeliveryState.DELIVERED
+
+    @pytest.mark.asyncio
+    async def test_native_cancelled_wake_propagates_and_releases_single_flight(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """取消原样传播（R2），且单飞标记在取消后释放、此前零核定交付。"""
+        fake = _FakeDao()
+        fake.answer_command = _answer_command_fact(
+            decision_kind="tool_permission",
+            resume_token="token-1",
+            request_payload={"approve": True},
+        )
+        attempts: list[str] = []
+
+        async def _resolve(token: str, _payload: Any, *, raise_on_transient: bool = False) -> bool:
+            attempts.append(token)
+            if len(attempts) == 1:
+                raise asyncio.CancelledError
+            return True
+
+        monkeypatch.setattr("services.agent_service.service.resolve_native_answer_event", _resolve)
+
+        service = _service(fake)
+        request = AnswerDeliveryRequest(user_scope="u1", command_record_id="cmd-1")
+        with pytest.raises(asyncio.CancelledError) as excinfo:
+            await service.deliver_answer(request)
+        assert isinstance(excinfo.value, asyncio.CancelledError)
+        assert [call[0] for call in fake.calls] == ["read_answer_command", "consume_answer"]
+
+        retried = await service.deliver_answer(request)
+
+        assert retried.delivery_state is DeliveryState.DELIVERED
+        assert [call[0] for call in fake.calls].count("mark_answer_delivered") == 1
 
     @pytest.mark.asyncio
     async def test_delivered_command_is_idempotent_and_not_resent(self) -> None:
