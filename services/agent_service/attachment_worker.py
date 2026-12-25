@@ -436,7 +436,10 @@ _JSON_ROOT_STARTERS: Final = frozenset('{["-0123456789tfn')
 
 
 def decode_json_text(data: bytes) -> str:
-    """统一 JSON 文本解码入口（剥离 UTF-8 BOM）；父进程嗅探与 worker 解析共用（I27）。"""
+    """worker 侧 JSON 全量解码入口（剥离 UTF-8 BOM）。
+
+    父进程嗅探不调用本函数（只做有界前缀嗅探），但两者共用同一错误码/消息（I27）。
+    """
 
     try:
         return data.decode("utf-8-sig")
@@ -444,16 +447,35 @@ def decode_json_text(data: bytes) -> str:
         raise AttachmentParseError("invalid_encoding", "JSON is not valid UTF-8 text") from exc
 
 
-def validate_json_root(data: bytes) -> None:
-    """JSON 根形态核验：对象/数组与标量根（字符串/数字/布尔/null）均合法。
+#: 父进程 JSON 内容嗅探的读取上限（字节）：只判 BOM/UTF-8 与前导空白之后的根首字符，
+#: 不构成全量结构校验（完整校验一律在 worker 内完成）。
+JSON_SNIFF_BYTES: Final = 4096
 
-    父进程内容嗅探与 worker 解析共用同一支持范围与同一错误码/消息，避免两套
-    判据漂移（I27）：合法 BOM 剥离后前导空白不计；非 UTF-8 与非法结构分别
-    报 ``invalid_encoding`` / ``invalid_structure``（与 :func:`_parse_json` 一致）。
+
+def sniff_json_root(data: bytes) -> None:
+    """父进程有界 JSON 嗅探：只解码前 ``JSON_SNIFF_BYTES`` 字节，不展开全量结构校验。
+
+    与 :func:`_parse_json` 共用根首字符集合与错误码/消息，父子入口结论一致（I27）。
+    两条边界：① 多字节字符跨越嗅探上限时由增量解码保留未完成字节，不误报
+    ``invalid_encoding``；② 前缀内只有空白而数据尚未读完时不拒绝——合法文件不得
+    因有界读取被误拒，结论交由 worker 的全量校验给出。
     """
 
-    text = decode_json_text(data).lstrip()
-    if not text or text[0] not in _JSON_ROOT_STARTERS:
+    head = data[:JSON_SNIFF_BYTES]
+    complete = len(data) <= JSON_SNIFF_BYTES
+    # 显式剥离 BOM 而非复用 ``utf-8-sig`` 增量解码器：后者在不完整 BOM 处（``final=True``）
+    # 静默丢弃字节，会与 worker 全量解码的 ``invalid_encoding`` 结论漂移。
+    offset = len(codecs.BOM_UTF8) if data.startswith(codecs.BOM_UTF8) else 0
+    try:
+        text = codecs.getincrementaldecoder("utf-8")().decode(head[offset:], final=complete)
+    except UnicodeDecodeError as exc:
+        raise AttachmentParseError("invalid_encoding", "JSON is not valid UTF-8 text") from exc
+    stripped = text.lstrip()
+    if not stripped:
+        if complete:
+            raise AttachmentParseError("invalid_structure", "JSON structure is invalid")
+        return
+    if stripped[0] not in _JSON_ROOT_STARTERS:
         raise AttachmentParseError("invalid_structure", "JSON structure is invalid")
 
 
@@ -867,6 +889,10 @@ def _inspect_xlsx_container(data: bytes) -> XlsxMetadata:
         infos = archive.infolist()
         if len(infos) > MAX_XLSX_ENTRIES:
             raise AttachmentParseError("invalid_structure", "XLSX container entry count exceeds the limit")
+        if "xl/workbook.xml" not in {info.filename for info in infos}:
+            # 声明为 XLSX 却不是 XLSX 容器：父进程只做魔数有界嗅探，容器身份的判定
+            # 下沉到此处，并沿用父进程既有错误码与消息，父子入口结论一致（I27）。
+            raise AttachmentParseError("attachment_type_mismatch", "content is not an XLSX container")
         by_name: dict[str, zipfile.ZipInfo] = {}
         seen: set[str] = set()
         total_declared = 0

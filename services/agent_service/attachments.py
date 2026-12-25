@@ -1,8 +1,8 @@
 """受管附件提取父进程（REQ D06 / DD §10.4）。
 
-职责：内容类型核验、D06 前置限额、受监督子进程生命周期（真实退出/超时/取消）、
-结果严格解码为 core 合同类型。解析本身在 ``attachment_worker`` 内完成，父进程
-不直接读取用户路径。
+职责：内容类型核验（O(1) 有界嗅探，不解析用户容器/全文）、D06 前置限额、受监督子进程
+生命周期（真实退出/超时/取消）、结果严格解码为 core 合同类型。解析与完整结构校验本身在
+``attachment_worker`` 内完成，父进程不直接读取用户路径。
 
 子进程 stdout/stderr 由独立管道线程**流式有界**接收：超限即停止累积并终止子进程，
 不做「先全量缓存、读完再判大小」（I74）。终止后必须确认进程与管道线程真实退出，
@@ -12,7 +12,6 @@
 from __future__ import annotations
 
 import asyncio
-import io
 import json
 import logging
 import os
@@ -22,7 +21,6 @@ import sys
 import tempfile
 import threading
 import time
-import zipfile
 from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -52,7 +50,7 @@ from services.agent_service.attachment_worker import (
     MAX_HEADER_BYTES,
     MAX_RESULT_BYTES,
     AttachmentParseError,
-    validate_json_root,
+    sniff_json_root,
 )
 from services.agent_service.subprocess_env import build_minimal_child_env
 from utils.thread_pool import TaskType, ThreadPoolManager
@@ -92,6 +90,8 @@ _EXTENSION_KINDS: Final[dict[str, AttachmentKind]] = {
 _PNG_MAGIC: Final = b"\x89PNG\r\n\x1a\n"
 _JPEG_MAGIC: Final = b"\xff\xd8\xff"
 _PDF_MAGIC: Final = b"%PDF-"
+#: ZIP 本地文件头魔数：XLSX 嗅探只核此 4 字节，容器结构由 worker 判定。
+_ZIP_MAGIC: Final = b"PK\x03\x04"
 
 
 class AttachmentWorkerError(Exception):
@@ -144,7 +144,12 @@ class AttachmentExtractionResult:
 
 
 def detect_attachment_kind(file_name: str, data: bytes) -> AttachmentKind:
-    """扩展名给候选、内容魔数核验；不吻合即拒绝（不信扩展名/ZIP 压缩率）。"""
+    """扩展名给候选、内容魔数核验；不吻合即拒绝（不信扩展名/ZIP 压缩率）。
+
+    本函数只做 O(1) 有界嗅探：XLSX 仅核 ZIP 魔数，JSON 仅看 ``JSON_SNIFF_BYTES`` 前缀。
+    完整 ZIP 容器校验（中央目录/条目数上限）与全量 JSON 结构校验一律在
+    ``attachment_worker`` 子进程内完成，父进程不解析用户内容（隔离与 DoS 预算归 worker）。
+    """
 
     if PurePath(file_name).name != file_name:
         raise AttachmentWorkerError("attachment_name_invalid", "file name must be a bare name without path")
@@ -164,30 +169,19 @@ def detect_attachment_kind(file_name: str, data: bytes) -> AttachmentKind:
         if not data.startswith(_JPEG_MAGIC):
             raise AttachmentWorkerError("attachment_type_mismatch", "content is not a JPEG image")
     elif candidate is AttachmentKind.XLSX:
-        if not _is_xlsx_container(data):
+        if not data.startswith(_ZIP_MAGIC):
             raise AttachmentWorkerError("attachment_type_mismatch", "content is not an XLSX container")
     elif candidate is AttachmentKind.JSON:
         # 与 worker 解析共用同一 JSON 支持范围：BOM 剥离、标量根/对象/数组合法，
         # 非法输入沿用 worker 的错误码与消息，父子入口结论一致（I27）。
         try:
-            validate_json_root(data)
+            sniff_json_root(data)
         except AttachmentParseError as exc:
             raise AttachmentWorkerError(exc.code, exc.message) from exc
     else:
         if b"\x00" in head:
             raise AttachmentWorkerError("attachment_type_mismatch", "content is not UTF-8 text")
     return candidate
-
-
-def _is_xlsx_container(data: bytes) -> bool:
-    if not data.startswith(b"PK\x03\x04"):
-        return False
-    try:
-        with zipfile.ZipFile(io.BytesIO(data)) as archive:
-            names = set(archive.namelist())
-    except (zipfile.BadZipFile, OSError):
-        return False
-    return "xl/workbook.xml" in names
 
 
 def worker_command() -> tuple[str, ...]:
