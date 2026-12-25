@@ -2553,6 +2553,31 @@ class TestDataSourceTabCoverageBranches:
         on_save({"token": "test_token"})
         assert "save_tushare_token" in [c[0] for c in fake_vm.method_calls]
         assert "secrets_save_overridden" in snack_cb.call_args[0][0]
+        # D09-10: 覆盖提示不得与「保存成功」并存
+        assert "settings_msg_saved" not in snack_cb.call_args[0][0]
+
+    def test_tushare_on_save_failed_shows_error(
+        self, mock_i18n_state, mock_app_colors_state, _mock_data_source_deps, monkeypatch
+    ):
+        """D09-10: FAILED → error snack (sys_snack_save_err), 不假报「保存成功」。"""
+        from ui.views.settings_tabs.data_source_tab import DataSourceTab
+
+        fake_vm, fake_tushare_vm = _patch_data_source_vms(monkeypatch)
+
+        async def _save_outcome(token: str) -> SaveOutcome:
+            fake_vm.method_calls.append(("save_tushare_token", {"token": token}))
+            return SaveOutcome.FAILED
+
+        fake_vm.save_tushare_token = _save_outcome
+        snack_cb = MagicMock()
+        page = _make_fake_page()
+        component = make_component(DataSourceTab, show_snack_callback=snack_cb)
+        _mount(component, page=page)
+        on_save = fake_tushare_vm._init_kwargs.get("on_save")
+        assert on_save is not None
+        on_save({"token": "test_token"})
+        assert "sys_snack_save_err" in snack_cb.call_args[0][0]
+        assert "settings_msg_saved" not in snack_cb.call_args[0][0]
 
     def test_tushare_on_save_no_secure_store_shows_error(
         self, mock_i18n_state, mock_app_colors_state, _mock_data_source_deps, monkeypatch
