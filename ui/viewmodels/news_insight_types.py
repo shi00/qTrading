@@ -41,9 +41,13 @@ __all__ = [
 
 @dataclass(frozen=True)
 class RiskQuote:
-    """事件的一条原文摘录引用（仅指向本次输入证据的 ``news_id``，§9.4）。"""
+    """事件的一条原文摘录引用（仅指向本次输入证据的 ``news_id``，§9.4）。
 
-    news_id: int
+    D09-04：``news_id`` 来自 DB ``JSONB`` 历史快照（不经模型复验），缺失/非法一律为
+    ``None``（未知，R21），不得填 0 冒充真实证据编号。
+    """
+
+    news_id: int | None
     quote: str
 
 
@@ -59,7 +63,8 @@ class RiskEvent:
     fact: str
     impact_reasoning: str
     uncertainty: str
-    confidence: int
+    # D09-04：None=未记录/非法（未知，R21），不得填 0 冒充合法置信度
+    confidence: int | None = None
     evidence_quotes: tuple[RiskQuote, ...] = ()
 
 

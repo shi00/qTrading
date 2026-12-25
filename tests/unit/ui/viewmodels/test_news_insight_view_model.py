@@ -10,6 +10,8 @@
 7. CancelledError 传播（R2）
 8. VM 无 flet import（R16/宪法）
 9. D09-02：跨股切票后旧请求迟到返回/异常不污染新标的 state；旧取消事件不被新请求清空
+10. D09-04：脏历史快照（confidence/news_id 缺失或非法）不得伪造 0（R21）；投影异常
+    必须落 error 而非永久停在 analyzing；投影段内的 CancelledError 仍向外传播（R2）
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import FrozenInstanceError
 from datetime import datetime
+from typing import cast
 from unittest.mock import AsyncMock, MagicMock
 from zoneinfo import ZoneInfo
 
@@ -31,9 +34,10 @@ from ui.viewmodels.news_insight_types import (
     PHASE_ERROR,
     PHASE_EVIDENCE_READY,
     PHASE_IDLE,
+    PHASE_LOADING_EVIDENCE,
     PHASE_READY,
 )
-from ui.viewmodels.news_insight_view_model import NewsInsightViewModel, _fmt_time
+from ui.viewmodels.news_insight_view_model import NewsInsightViewModel, _fmt_time, _safe_int_or_none
 
 pytestmark = pytest.mark.unit
 
@@ -754,6 +758,135 @@ class TestOnTaskDoneExc:
         vm._active_task = task
         vm._on_task_done(task)  # 不应抛出，仅记录日志
         assert vm._active_task is None
+
+
+class TestSafeIntOrNone:
+    """D09-04：``_safe_int_or_none`` 只接受真实整数语义，缺失/非法/bool 一律 None（R21）。"""
+
+    @pytest.mark.parametrize("value", [None, True, False, "abc", "", " ", [], {}, float("nan"), float("inf")])
+    def test_unrecorded_or_illegal_is_none(self, value):
+        assert _safe_int_or_none(value) is None
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [(85, 85), ("85", 85), (" 85 ", 85), (85.9, 85), (-3, -3), (0, 0), ("0", 0)],
+    )
+    def test_recorded_values_parsed(self, value, expected):
+        assert _safe_int_or_none(value) == expected
+
+
+class TestDirtySnapshotProjection:
+    """D09-04：历史 JSONB 快照未经模型复验，脏值不得击穿投影（永久转圈）或伪造 0（R21）。"""
+
+    async def _ready_with(self, fake_service, events):
+        fake_service.analyze = AsyncMock(
+            return_value=NewsInsightOutcome(result=_make_result(events=events), reused=True, reuse_type="cache_hit")
+        )
+        vm = NewsInsightViewModel(service=fake_service)
+        vm.select_stock("000001.SZ")
+        await _drain(vm)
+        vm.generate()
+        await _drain(vm)
+        return vm
+
+    async def test_missing_event_confidence_is_none_not_zero(self, fake_service):
+        vm = await self._ready_with(fake_service, [{"event_type": "litigation", "confidence": None}])
+        assert vm.state.phase == PHASE_READY
+        assert len(vm.state.events) == 1
+        assert vm.state.events[0].confidence is None
+
+    @pytest.mark.parametrize("bad", ["abc", "", True, False, [1], {"score": 1}])
+    async def test_illegal_event_confidence_is_none(self, fake_service, bad):
+        vm = await self._ready_with(fake_service, [{"event_type": "litigation", "confidence": bad}])
+        assert vm.state.phase == PHASE_READY
+        assert vm.state.events[0].confidence is None
+
+    async def test_numeric_string_confidence_parsed(self, fake_service):
+        """JSONB 里可能存成字符串数字：能解析则保留，不丢有效信息。"""
+        vm = await self._ready_with(fake_service, [{"event_type": "litigation", "confidence": "87"}])
+        assert vm.state.phase == PHASE_READY
+        assert vm.state.events[0].confidence == 87
+
+    async def test_recorded_zero_confidence_kept_as_zero(self, fake_service):
+        """真实的 0 分置信度必须保留，不得与「未记录（None）」混淆。"""
+        vm = await self._ready_with(fake_service, [{"event_type": "litigation", "confidence": 0}])
+        assert vm.state.phase == PHASE_READY
+        assert vm.state.events[0].confidence == 0
+
+    async def test_absent_confidence_key_is_none(self, fake_service):
+        vm = await self._ready_with(fake_service, [{"event_type": "litigation"}])
+        assert vm.state.phase == PHASE_READY
+        assert vm.state.events[0].confidence is None
+
+    async def test_missing_quote_news_id_is_none_not_zero(self, fake_service):
+        events = [{"event_type": "litigation", "evidence_quotes": [{"news_id": None}, {"news_id": "bad"}]}]
+        vm = await self._ready_with(fake_service, events)
+        assert vm.state.phase == PHASE_READY
+        assert [q.news_id for q in vm.state.events[0].evidence_quotes] == [None, None]
+
+    async def test_valid_quote_news_id_kept(self, fake_service):
+        events = [{"event_type": "litigation", "evidence_quotes": [{"news_id": 7, "quote": "原文"}]}]
+        vm = await self._ready_with(fake_service, events)
+        assert vm.state.phase == PHASE_READY
+        assert vm.state.events[0].evidence_quotes[0].news_id == 7
+
+    async def test_non_dict_event_skipped(self, fake_service):
+        """非 dict 事件项跳过：单条脏数据不得击穿整次分析投影。"""
+        vm = await self._ready_with(fake_service, [None, "junk", {"event_type": "litigation", "confidence": 60}])
+        assert vm.state.phase == PHASE_READY
+        assert [e.event_type for e in vm.state.events] == ["litigation"]
+        assert vm.state.events[0].confidence == 60
+
+
+class TestProjectionFailureFailsClosed:
+    """D09-04：投影异常必须落 error（可重试），不得逃逸后把 UI 永久留在 analyzing。"""
+
+    async def test_apply_outcome_error_sets_error_not_stuck(self, fake_service, monkeypatch):
+        vm = NewsInsightViewModel(service=fake_service)
+        vm.select_stock("000001.SZ")
+        await _drain(vm)
+        monkeypatch.setattr(vm, "_apply_outcome", MagicMock(side_effect=RuntimeError("projection boom")))
+        vm.generate()
+        await _drain(vm)
+        assert vm.state.phase == PHASE_ERROR
+        assert vm.state.message is not None
+        assert vm.state.message.key == "news_insight_err_analyze"
+
+    async def test_apply_outcome_cancelled_propagates(self, fake_service, monkeypatch):
+        """R2：投影段内的 CancelledError 必须向外传播，不得被转译为 error 态。"""
+        vm = NewsInsightViewModel(service=fake_service)
+        vm.select_stock("000001.SZ")
+        await _drain(vm)
+        monkeypatch.setattr(vm, "_apply_outcome", MagicMock(side_effect=asyncio.CancelledError()))
+        vm.generate()
+        await asyncio.sleep(0.05)
+        assert vm.state.phase == PHASE_ANALYZING
+        assert vm.state.message is None
+        assert vm._active_task is None
+
+    async def test_evidence_projection_error_sets_error(self, fake_service):
+        """证据投影失败（脏 news_id）→ error 可重试，不得停在 loading_evidence。"""
+        bad_doc = EvidenceDocument(news_id=cast(int, "bad"), quoteable_text="正文")  # 模拟 JSONB 脏值
+        fake_service.load_evidence_preview = AsyncMock(return_value=([bad_doc], {}))
+        vm = NewsInsightViewModel(service=fake_service)
+        vm.select_stock("000001.SZ")
+        await _drain(vm)
+        assert vm.state.phase == PHASE_ERROR
+        assert vm.state.message is not None
+        assert vm.state.message.key == "news_insight_err_evidence"
+
+    async def test_evidence_projection_cancelled_propagates(self, fake_service, monkeypatch):
+        """R2：证据投影段的 CancelledError 同样不得被吞成 error 文案。"""
+        fake_service.load_evidence_preview = AsyncMock(return_value=([_make_evidence()], {}))
+        vm = NewsInsightViewModel(service=fake_service)
+        monkeypatch.setattr(
+            "ui.viewmodels.news_insight_view_model._evidence_to_items",
+            MagicMock(side_effect=asyncio.CancelledError()),
+        )
+        vm.select_stock("000001.SZ")
+        await asyncio.sleep(0.05)
+        assert vm.state.phase == PHASE_LOADING_EVIDENCE
+        assert vm.state.message is None
 
 
 async def _drain(vm: NewsInsightViewModel) -> None:

@@ -15,7 +15,10 @@
 - R2：子任务 ``CancelledError`` 一律 ``raise`` 重新抛出，不吞没
 - R11：取消事件按请求在运行中循环内构造独立 ``asyncio.Event``，用后即弃，不跨循环复用
 - D09-02：单调 ``_request_generation`` + ``ts_code`` 守卫，迟到的旧请求结果不写入新标的 state
-- R21：无置信度/无风险等级用 ``None`` 表示未知，不填充低风险
+- D09-04：投影段（``_apply_outcome`` / 证据映射）纳入 ``try``，脏历史快照落 ``error``
+  可重试，不逃逸成永久 ``analyzing`` 转圈
+- R21：无置信度/无风险等级用 ``None`` 表示未知，不填充低风险；事件的 ``confidence`` /
+  引用 ``news_id`` 缺失或非法同样为 ``None``（不填 0 冒充合法值）
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import logging
+import math
 
 from services.news_insight_models import EvidenceDocument
 from services.news_insight_service import NewsInsightService, NewsInsightSourceDbError
@@ -148,12 +152,40 @@ def _events_dropped_summary(dropped) -> tuple[int | None, tuple[str, ...]]:
     return total, tuple(reasons)
 
 
+def _safe_int_or_none(value: object) -> int | None:
+    """宽松解析整数值：缺失/非法/``bool`` → ``None``（未知，R21，不得填 0 冒充合法值）。
+
+    D09-04：历史快照由 DB ``JSONB`` 回读、不经 Pydantic 复验，``confidence`` /
+    ``news_id`` 可能是 ``None``、字符串数字或任意脏值；``bool`` 虽为 ``int`` 子类，
+    但 ``True``/``False`` 不是有效置信度或证据编号，一律按未知处理。
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if math.isfinite(value) else None
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except ValueError:
+            return None
+    return None
+
+
 def _events_to_tuple(events: list) -> tuple[RiskEvent, ...]:
-    """把服务层事件 dict 列表转不可变 RiskEvent tuple。"""
+    """把服务层事件 dict 列表转不可变 RiskEvent tuple。
+
+    D09-04：脏值容错——非 dict 事件项跳过、``confidence`` / 引用 ``news_id`` 缺失或
+    非法还原为 ``None``（R21）。单条脏数据不得抛异常击穿整次投影（否则 UI 停在
+    ``PHASE_ANALYZING`` 永久转圈）。
+    """
     out: list[RiskEvent] = []
     for ev in events or []:
+        if not isinstance(ev, dict):
+            continue
         quotes = tuple(
-            RiskQuote(news_id=int(q.get("news_id", 0)), quote=str(q.get("quote", "")))
+            RiskQuote(news_id=_safe_int_or_none(q.get("news_id")), quote=str(q.get("quote", "")))
             for q in (ev.get("evidence_quotes") or [])
             if isinstance(q, dict)
         )
@@ -167,7 +199,7 @@ def _events_to_tuple(events: list) -> tuple[RiskEvent, ...]:
                 fact=str(ev.get("fact", "")),
                 impact_reasoning=str(ev.get("impact_reasoning", "")),
                 uncertainty=str(ev.get("uncertainty", "")),
-                confidence=int(ev.get("confidence", 0)),
+                confidence=_safe_int_or_none(ev.get("confidence")),
                 evidence_quotes=quotes,
             )
         )
@@ -293,6 +325,17 @@ class NewsInsightViewModel(ObservableViewModelMixin[NewsInsightState]):
             evidence, coverage = await self._service.load_evidence_preview(
                 ts_code, stock_name or None, cancel_event=cancel_event
             )
+            if self._request_is_stale(generation, ts_code):
+                return
+            has_evidence = bool(evidence)
+            # D09-04：投影（证据/覆盖映射）必须在 try 内——脏值异常要落 error，不得逃逸后
+            # 让 UI 永久停在 loading_evidence。
+            self._set_state(
+                phase=PHASE_EVIDENCE_READY if has_evidence else PHASE_DEGRADED,
+                evidence=_evidence_to_items(evidence),
+                coverage=_coverage_to_source(coverage),
+                message=Message("news_insight_no_evidence") if not has_evidence else None,
+            )
         except asyncio.CancelledError:
             raise
         except NewsInsightSourceDbError as e:
@@ -304,25 +347,18 @@ class NewsInsightViewModel(ObservableViewModelMixin[NewsInsightState]):
                 phase=PHASE_ERROR,
                 message=Message("news_insight_db_error", params={"ts_code": ts_code}),
             )
-            return
         except Exception as e:
-            logger.error("[NewsInsightVM] load evidence failed (%s): %s", ts_code, DataSanitizer.sanitize_error(e))
+            logger.error(
+                "[NewsInsightVM] load evidence or projection failed (%s): %s",
+                ts_code,
+                DataSanitizer.sanitize_error(e),
+            )
             if self._request_is_stale(generation, ts_code):
                 return
             self._set_state(
                 phase=PHASE_ERROR,
                 message=Message("news_insight_err_evidence", params={"ts_code": ts_code}),
             )
-            return
-        if self._request_is_stale(generation, ts_code):
-            return
-        has_evidence = bool(evidence)
-        self._set_state(
-            phase=PHASE_EVIDENCE_READY if has_evidence else PHASE_DEGRADED,
-            evidence=_evidence_to_items(evidence),
-            coverage=_coverage_to_source(coverage),
-            message=Message("news_insight_no_evidence") if not has_evidence else None,
-        )
 
     async def _analyze_task(self, ts_code: str, generation: int) -> None:
         """分析子任务（ready/error；缓存命中直接 ready 并标注复用）；写 state 前校验代次与标的。"""
@@ -334,6 +370,11 @@ class NewsInsightViewModel(ObservableViewModelMixin[NewsInsightState]):
         stock_name = self._state.stock_name
         try:
             outcome = await self._service.analyze(ts_code, stock_name or None, cancel_event=cancel_event)
+            if self._request_is_stale(generation, ts_code):
+                return
+            # D09-04：投影（_apply_outcome → _events_to_tuple）必须在 try 内——脏历史快照
+            # 导致的投影异常要落 error（可重试），不得逃逸后让 UI 永久停在 analyzing。
+            self._apply_outcome(outcome)
         except asyncio.CancelledError:
             raise
         except NewsInsightSourceDbError as e:
@@ -345,19 +386,18 @@ class NewsInsightViewModel(ObservableViewModelMixin[NewsInsightState]):
                 phase=PHASE_ERROR,
                 message=Message("news_insight_db_error", params={"ts_code": ts_code}),
             )
-            return
         except Exception as e:
-            logger.error("[NewsInsightVM] analyze failed (%s): %s", ts_code, DataSanitizer.sanitize_error(e))
+            logger.error(
+                "[NewsInsightVM] analyze or outcome projection failed (%s): %s",
+                ts_code,
+                DataSanitizer.sanitize_error(e),
+            )
             if self._request_is_stale(generation, ts_code):
                 return
             self._set_state(
                 phase=PHASE_ERROR,
                 message=Message("news_insight_err_analyze", params={"ts_code": ts_code}),
             )
-            return
-        if self._request_is_stale(generation, ts_code):
-            return
-        self._apply_outcome(outcome)
 
     def _apply_outcome(self, outcome) -> None:
         """把 NewsInsightOutcome 映射到 state（success → ready；失败/degraded → 对应态）。"""
