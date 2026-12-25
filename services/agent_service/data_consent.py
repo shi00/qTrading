@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
@@ -616,8 +617,79 @@ _CONSENT_WAIT_KEY_SEED: Final[str] = "data_consent_wait"
 #: DBOS 外部事件主题前缀（与 pydantic-ai DBOS 引擎的答复发送同主题；升级时须核对）。
 _EVENT_TOPIC_PREFIX: Final[str] = "pydantic_ai__external_event:"
 
-#: 进程内回退等待（非 workflow 代码：装配 / 单测 / 旧在途）：事件键 → 结果 future。
-_in_process_waits: dict[str, asyncio.Future[bool]] = {}
+#: 进程内回退等待（非 workflow 代码：装配 / 单测 / 旧在途）：事件键 → 该键下的全部等待 future。
+#: 同一 ``consent_id`` 允许并存多个等待者（并发叶 / 重试 / 各自事件循环）：每个等待者只登记自己的
+#: future，答复时逐个投递；任一等待者取消或超时只摘除自身，不波及其他等待者。
+#: 所属循环已关闭的等待者无法从本地摘除（其协程随循环终止），该残留条目只在进程退出时回收；
+#: 唤醒侧遇此类条目一律跳过并回落到持久令牌分支（不伪造唤醒）。
+_in_process_waits: dict[str, set[asyncio.Future[bool]]] = {}
+
+#: 等待者登记 / 摘除 / 桶回收的互斥锁：三者可能来自不同事件循环线程，「摘空即回收键」与
+#: 「登记到同一键」必须原子，否则会登记进已被回收的孤儿桶（答复永久丢失）。只在纯内存字典
+#: 操作范围内持有，不跨越 ``await`` 或任何 IO。
+_in_process_waits_lock = threading.Lock()
+
+
+def _register_in_process_wait(key: str, future: asyncio.Future[bool]) -> None:
+    """登记单个等待 future（并发等待者各持一份，不得覆盖他人）。"""
+
+    with _in_process_waits_lock:
+        _in_process_waits.setdefault(key, set()).add(future)
+
+
+def _unregister_in_process_wait(key: str, future: asyncio.Future[bool]) -> None:
+    """摘除单个等待 future 并回收空桶（不得按事件键整桶删除，否则误删并发等待者）。"""
+
+    with _in_process_waits_lock:
+        waiters = _in_process_waits.get(key)
+        if waiters is None:
+            return
+        waiters.discard(future)
+        if not waiters:
+            _in_process_waits.pop(key, None)
+
+
+def _snapshot_in_process_waits(key: str) -> tuple[asyncio.Future[bool], ...]:
+    """取该事件键下等待者的快照（迭代期间其他线程仍可能登记 / 摘除）。"""
+
+    with _in_process_waits_lock:
+        return tuple(_in_process_waits.get(key, ()))
+
+
+def _settle_wait_future(future: asyncio.Future[bool], approved: bool) -> None:
+    """在 future 所属循环内落定结果；已完成 / 已取消者保持原状（不抛 ``InvalidStateError``）。"""
+
+    if not future.done():
+        future.set_result(approved)
+
+
+def _wake_wait_future(
+    future: asyncio.Future[bool],
+    approved: bool,
+    current_loop: asyncio.AbstractEventLoop,
+) -> bool:
+    """唤醒单个等待 future，返回结果是否已投递到其所属事件循环。
+
+    跨线程 / 跨循环一律经 future **所属** 循环的 ``call_soon_threadsafe`` 投递（R11：不得跨
+    循环直接 ``set_result``）；所属循环已关闭时安全跳过并记 debug 日志（不抛、不伪造唤醒）。
+    """
+
+    loop = future.get_loop()
+    if loop is current_loop:
+        if future.done():
+            return False
+        _settle_wait_future(future, approved)
+        return True
+    if loop.is_closed():
+        logger.debug("[DataConsent] in-process consent wait loop already closed; wake skipped")
+        return False
+    try:
+        loop.call_soon_threadsafe(_settle_wait_future, future, approved)
+    except RuntimeError:
+        # 「判定未关闭」到「投递」之间循环被关闭：答复不落地，按未投递返回（不静默伪造唤醒）。
+        logger.debug("[DataConsent] in-process consent wait loop closed before wake; wake skipped")
+        return False
+    return True
 
 
 def data_consent_wait_key(consent_id: str) -> str:
@@ -693,31 +765,40 @@ def _durable_approval(message: object) -> bool:
 
 
 async def _wait_in_process(consent_id: str, timeout: timedelta) -> bool:
-    """进程内回退等待（无跨进程持久化；仅供装配 / 单测 / 旧在途）。"""
+    """进程内回退等待（无跨进程持久化；仅供装配 / 单测 / 旧在途）。
+
+    同一事件键下可并存多个等待者：本函数只登记 / 摘除自己的 future，等待超时按未获准返回；
+    ``CancelledError`` 原样传播（R2），摘除由 ``finally`` 保证。
+    """
 
     key = data_consent_wait_key(consent_id)
     future: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
-    _in_process_waits[key] = future
+    _register_in_process_wait(key, future)
     try:
         return await asyncio.wait_for(future, timeout.total_seconds())
     except TimeoutError:
         return False
     finally:
-        _in_process_waits.pop(key, None)
+        _unregister_in_process_wait(key, future)
 
 
 async def resume_data_consent_wait(consent_id: str, *, approved: bool, token: str | None = None) -> bool:
     """唤醒等待该许可的叶；返回值只表达「答复是否已被投递通道接受」。
 
-    进程内回退等待优先就地唤醒（装配 / 单测 / 旧在途）；否则按持久令牌经引擎发送答复
+    进程内回退等待优先就地唤醒：同一 ``consent_id`` 下的 **全部** 未完成等待者逐个投递
+    （跨线程 / 跨循环经其所属事件循环，见 :func:`_wake_wait_future`）；没有任何等待者可投递
+    （无等待者 / 已全部落定 / 所属循环已关闭）时，按持久令牌经引擎发送答复
     （:func:`~services.agent_service.answer_events.resolve_native_answer_event`，其返回值
     在持久分支只代表「消息已被引擎接受」，无法证明仍有等待者）。审批事实已由调用方先
     落库；唤醒只是「通知等待者重新核权」，不构成授权证据（R21）。
     """
 
-    future = _in_process_waits.get(data_consent_wait_key(consent_id))
-    if future is not None and not future.done():
-        future.set_result(bool(approved))
+    current_loop = asyncio.get_running_loop()
+    woken = 0
+    for future in _snapshot_in_process_waits(data_consent_wait_key(consent_id)):
+        if _wake_wait_future(future, bool(approved), current_loop):
+            woken += 1
+    if woken:
         return True
     if token is None:
         return False
