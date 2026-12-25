@@ -1488,6 +1488,8 @@ class AIStreamMixin:
             finally:
                 # F02: id-scoped 释放 — 仅当句柄仍指向本任务时清空。防「旧任务完成清空
                 # 新任务句柄」导致新运行失去页面取消入口；陈旧回调不再无条件覆盖。
+                # D09-06: 同一 id-scoped 段内一并复位 _strategy_submitted（提交标记与取消
+                # 句柄共同构成入口占用，单清其一会让运行结束后仍拒绝新运行）。
                 self._release_run(task_id)
                 # VMS-F03: 兜底释放本运行 loading（各显式结束分支已优先释放；此处仅在
                 # 意外提前返回路径仍持有 token 时复位，绝不清后发操作接管的 loading）。
@@ -1559,13 +1561,17 @@ class AIStreamMixin:
             self._active_task_id = task_id  # Task 3.2: 保存供 cancel_strategy
 
     def _release_run(self, task_id: str) -> None:
-        """F02: id-scoped 释放取消句柄 — 仅当句柄仍指向 ``task_id`` 时清空。
+        """F02/D09-06: id-scoped 释放运行句柄与提交标记 — 仅当句柄仍指向 ``task_id`` 时清空。
 
-        防止陈旧回调（旧任务的 ``_execute_screening`` finally / 终态通知）清空已被
-        新任务占用的句柄，从而误取消正在运行的新任务。
+        防止陈旧回调（旧任务的 ``_execute_screening`` finally / 终态兜底）清空已被
+        新任务占用的句柄与提交标记，从而误取消正在运行的新任务、或让新运行丢失入口
+        去重语义。``_strategy_submitted`` 必须与 ``_active_task_id`` 同段复位：二者共同
+        构成 ``run_strategy`` 的入口占用，单清其一会残留一侧导致永久拒绝新运行。
         """
-        if self._active_task_id == task_id:
-            self._active_task_id = None
+        if self._active_task_id != task_id:
+            return
+        self._active_task_id = None
+        self._strategy_submitted = False
 
     def _finish_run_loading(self, token: object | None) -> dict[str, bool]:
         """VMS-F03: 运行结束路径释放 loading 所有权。
