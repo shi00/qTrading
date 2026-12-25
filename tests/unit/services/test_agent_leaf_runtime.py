@@ -111,10 +111,10 @@ _SNAPSHOT = ExecutionSnapshot(
 )
 
 
-def _context(node_id: str = "n1") -> LeafExecutionContext:
+def _context(node_id: str = "n1", *, round_id: str = "round-1") -> LeafExecutionContext:
     return LeafExecutionContext(
         execution_id="execution-1",
-        round_id="round-1",
+        round_id=round_id,
         plan_digest="b" * 64,
         node=PlanNodeSpec(node_id=node_id, target="梳理公司业务", role_key="analyst"),
     )
@@ -247,6 +247,7 @@ class _FakeDao:
         self.facts = facts or _Facts()
         self.authority = authority
         self.node_authority: Any | None = None
+        self.node_authority_calls = 0
         self.fact_calls = 0
         self.bind_requests: list[Any] = []
         self.claim_requests: list[Any] = []
@@ -262,6 +263,7 @@ class _FakeDao:
         return self.authority
 
     async def read_latest_node_data_consent(self, *, execution_id: str, node_id: str) -> Any | None:
+        self.node_authority_calls += 1
         return self.node_authority
 
     async def bind_actual_input(self, request: Any) -> Any:
@@ -731,23 +733,43 @@ class TestResolveLeafDataConsent:
         dao = _FakeDao(authority=_Authority(_binding(expires_at=None)))
         assert await resolve_leaf_data_consent(_context(), dao=dao) is None
 
-    async def test_reuses_approved_consent_from_prior_round(self) -> None:
-        """重试轮（新 round）复用同 execution+node 的已批准许可（一次批准一次有效）。"""
+    async def test_prior_round_approved_consent_is_not_reused(self) -> None:
+        """D08-10/M19：重试轮不得复用旧轮批准——旧轮绑定会被 ``claim_data_consent``
+        以 ``operation_scope_mismatch`` 拒收（重试叶必然死循环失败）。"""
 
         prior = _binding(consent_id="dec-prior", round_id="round-0", revision=2)
         dao = _FakeDao(authority=None)
         dao.node_authority = _Authority(prior, revision=2)
-        payload = await resolve_leaf_data_consent(_context(), dao=dao)
 
-        assert payload is not None
-        assert payload["consent_id"] == "dec-prior"
-        assert payload["expected_consent_revision"] == 2
+        assert await resolve_leaf_data_consent(_context(), dao=dao) is None
+        assert dao.node_authority_calls == 0
 
-    async def test_unusable_prior_round_consent_is_not_reused(self) -> None:
+    async def test_expired_prior_round_consent_is_not_reused(self) -> None:
         prior = _binding(consent_id="dec-prior", round_id="round-0", expires_at="2020-01-01T00:00:00.000000Z")
         dao = _FakeDao(authority=None)
         dao.node_authority = _Authority(prior, revision=2)
+
         assert await resolve_leaf_data_consent(_context(), dao=dao) is None
+        assert dao.node_authority_calls == 0
+
+    async def test_revoked_current_round_consent_is_not_replaced_by_prior_round(self) -> None:
+        """撤销后重试：当前轮撤销不得回退到旧轮批准（否则外发已撤销的连接/资料）。"""
+
+        revoked = _binding(consent_id="dec-now", state=DataConsentState.REVOKED, revision=3)
+        prior = _binding(consent_id="dec-prior", round_id="round-0", revision=2)
+        dao = _FakeDao(authority=_Authority(revoked, revision=3))
+        dao.node_authority = _Authority(prior, revision=2)
+
+        assert await resolve_leaf_data_consent(_context(), dao=dao) is None
+        assert dao.node_authority_calls == 0
+
+    async def test_round_mismatch_authority_fails_closed(self) -> None:
+        """同轮读取面若给出其他轮绑定（数据自洽性破坏）→ fail-closed，不复用。"""
+
+        dao = _FakeDao(authority=_Authority(_binding(round_id="round-0")))
+        with pytest.raises(ValueError) as excinfo:
+            await resolve_leaf_data_consent(_context(), dao=dao)
+        assert "scope does not match" in str(excinfo.value)
 
 
 class _ComparisonDao(_FakeDao):
@@ -1519,6 +1541,43 @@ class TestLeafRunnerDataConsentApplication:
         assert outcome.error_code == LEAF_DATA_CONSENT_REQUIRED
         assert len(produced) == 1
         assert agent_calls == []
+
+    async def test_round_two_retry_opens_fresh_approval_before_outbound(self) -> None:
+        """D08-10：Round1 批准失败后 Round2 重试须重新进入待批（不复用旧轮批准）。"""
+
+        prior = _binding(consent_id="dec-prior", round_id="round-0", revision=2)
+        dao = _FakeDao(authority=None)
+        dao.node_authority = _Authority(prior, revision=2)
+        produced: list[LeafModelBinding] = []
+        agent_calls: list[int] = []
+
+        async def _model_binding(context: LeafExecutionContext) -> LeafModelBinding:
+            return await resolve_agent_model_binding(
+                context,
+                data_consent_provider=functools.partial(resolve_leaf_data_consent, dao=dao),
+            )
+
+        async def _agent_runner(*_args: Any) -> Any:  # pragma: no cover - 断言不被调用
+            agent_calls.append(1)
+            raise AssertionError("leaf agent must not run before round-2 approval")
+
+        async def _producer(_context: LeafExecutionContext, resolved: LeafModelBinding) -> None:
+            produced.append(resolved)
+
+        runner = build_leaf_runner(
+            model_binding=_model_binding,
+            agent_runner=_agent_runner,
+            data_consent_producer=_producer,
+        )
+        outcome = await runner(_context(round_id="round-2"))
+
+        assert outcome.state == "failed"
+        assert outcome.error_code == LEAF_DATA_CONSENT_REQUIRED
+        assert len(produced) == 1
+        assert produced[0].binding["require_data_consent"] is True
+        assert "data_consent" not in produced[0].binding
+        assert agent_calls == []
+        assert dao.node_authority_calls == 0
 
     async def test_missing_producer_still_fails_closed(self) -> None:
         async def _model_binding(_context: LeafExecutionContext) -> LeafModelBinding:

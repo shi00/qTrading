@@ -543,12 +543,12 @@ def _dispatchable_authority(
     *,
     facts: Any,
     context: LeafExecutionContext,
-    require_round: bool,
 ) -> Any | None:
-    """校验决定作用域/摘要并仅返回「已批准且未过期」的权威绑定。
+    """校验决定作用域/轮归属/摘要并仅返回「已批准且未过期」的权威绑定。
 
-    ``require_round=True`` 为同轮决定（round 必须严格相等）；``False`` 为跨轮
-    复用（仅要求同用户域同执行）。作用域不一致 / 摘要不自洽 → 抛错（装配期
+    轮归属必须严格等于本次叶执行的 ``round_id``（检视 M19 单轮隔离）：跨轮绑定
+    会被 ``claim_data_consent`` 的轮归属核验以 ``operation_scope_mismatch`` 拒收，
+    故此处不容忍跨轮复用。作用域/轮归属不一致 / 摘要不自洽 → 抛错（装配期
     fail-closed，零外发）；pending / 撤销 / 过期 → ``None``（交申请生产者）。
     """
 
@@ -560,7 +560,7 @@ def _dispatchable_authority(
     if (
         binding.user_scope != facts.user_scope
         or binding.execution_id != context.execution_id
-        or (require_round and binding.round_id != context.round_id)
+        or binding.round_id != context.round_id
     ):
         raise ValueError("data consent binding scope does not match leaf execution")
     if data_consent_source_scope_digest(binding.source_selections) != binding.source_scope_digest:
@@ -575,9 +575,14 @@ async def resolve_leaf_data_consent(
 ) -> Mapping[str, Any] | None:
     """生产默认资料许可提供者（I43）：按 execution/round/node 读权威决定。
 
+    只认**当前轮**（``execution_id + round_id + node_id``）的决定，不跨轮复用旧轮
+    批准（检视 M19 单轮隔离）：旧轮绑定被 ``claim_data_consent`` 的轮归属核验以
+    ``operation_scope_mismatch`` 拒收，复用只会让重试叶在许可有效期内反复失败。
     无决定行 / 决定尚为 pending / 已过期或已撤销 → ``None``（装配侧写入
-    ``require_data_consent``，执行器零外发拒绝；由申请生产者创建或复用待批决定）。
-    决定行不可读 / 作用域不一致 / 摘要不自洽 → 抛错（装配期 fail-closed，零外发）。
+    ``require_data_consent``，执行器零外发拒绝；由申请生产者按当前轮事实创建
+    本轮待批决定）。
+    决定行不可读 / 作用域或轮归属不一致 / 摘要不自洽 → 抛错（装配期 fail-closed，
+    零外发）。
     返回值恰为执行器 ``data_consent`` 契约的 15 键（不含 ``attempt_id``）；
     ``operation_id`` 为叶首回合派生身份占位——真实 operation 身份在执行器逐次
     取 ``model_call_id`` 覆盖（一模型调用一 operation）。
@@ -601,16 +606,11 @@ async def resolve_leaf_data_consent(
         round_id=context.round_id,
         node_id=context.node.node_id,
     )
-    chosen = _dispatchable_authority(current, facts=facts, context=context, require_round=True)
+    chosen = _dispatchable_authority(current, facts=facts, context=context)
     if chosen is None:
-        # 重试轮以新 round_id 重做同一叶：同 execution+node 的最近批准（若仍覆盖
-        # 当前冻结事实）可复用；事实分叉由 resolve_agent_model_binding 复核拒绝。
-        latest = await agent_dao.read_latest_node_data_consent(
-            execution_id=context.execution_id, node_id=context.node.node_id
-        )
-        if latest is not None and (current is None or latest.consent_id != current.consent_id):
-            chosen = _dispatchable_authority(latest, facts=facts, context=context, require_round=False)
-    if chosen is None:
+        # 单轮隔离（检视 M19）：新轮（含重试轮）不复用其他轮次的批准——旧轮绑定会被
+        # claim_data_consent 的轮归属核验以 operation_scope_mismatch 拒收；本轮无
+        # 可派发决定即交申请生产者按当前冻结事实创建本轮待批决定。
         return None
     binding = chosen.binding
     payload: dict[str, Any] = {
