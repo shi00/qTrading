@@ -330,6 +330,8 @@ class TestClaimGrantGuards:
         fact = await _dao(conn).claim_tool_dispatch(_claim_request())
 
         assert fact.grant_state is ToolGrantState.CLAIMED and fact.grant_revision == 2
+        # D08-15：胜者事实是新鲜认领，不是重放。
+        assert fact.replayed is False
         assert len(conn.updates) == 1
         params = _update_params(conn.updates[0])
         assert params["dispatch_operation_id"] == "op-1"
@@ -346,7 +348,20 @@ class TestClaimGrantGuards:
         fact = await _dao(conn).claim_tool_dispatch(_claim_request())
 
         assert fact.grant_state is ToolGrantState.CLAIMED and fact.grant_revision == 2
+        # D08-15：重放快路径（目标态已达 + 版本=期望+1）必须显式标记为重放事实，
+        # 否则调用门无法区分「本次新鲜认领」与「他人已认领」，会二次外发 MCP。
+        assert fact.replayed is True
         assert conn.reads == ["agent_decision"] and conn.updates == []
+
+    async def test_claim_replay_with_unbound_legacy_row_is_marked_replayed(self) -> None:
+        """D08-15：历史行无 dispatch_operation_id 时无从区分胜者，事实同样按重放标记。"""
+
+        conn = _GrantGuardConn(decision=_decision(grant_state="claimed", grant_revision=2))
+        fact = await _dao(conn).claim_tool_dispatch(_claim_request(operation_id="op-other"))
+
+        assert fact.grant_state is ToolGrantState.CLAIMED
+        assert fact.replayed is True
+        assert conn.updates == []
 
     async def test_claim_replay_by_other_operation_conflicts(self) -> None:
         conn = _GrantGuardConn(
@@ -379,6 +394,16 @@ class TestRevokeGrantGuards:
         assert "dispatch_operation_id" not in params
         assert params["grant_state"] == "revoked"
         assert "agent_operation" not in conn.reads
+
+    async def test_revoke_replay_is_marked_replayed(self) -> None:
+        """D08-15：撤销重放同走快路径，事实同样标记为重放（零新写）。"""
+
+        conn = _GrantGuardConn(decision=_decision(grant_state="revoked", grant_revision=2))
+        fact = await _dao(conn).revoke_tool_grant(_revoke_request())
+
+        assert fact.grant_state is ToolGrantState.REVOKED and fact.grant_revision == 2
+        assert fact.replayed is True
+        assert conn.updates == []
 
 
 class _GateDaoConn:

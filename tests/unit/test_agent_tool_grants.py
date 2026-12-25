@@ -47,11 +47,13 @@ class _Dao:
         claim_error: Exception | None = None,
         read_error: Exception | None = None,
         claimed_state: ToolGrantState = ToolGrantState.CLAIMED,
+        replayed: bool = False,
     ) -> None:
         self.scope = scope
         self.claim_error = claim_error
         self.read_error = read_error
         self.claimed_state = claimed_state
+        self.replayed = replayed
         self.claim_requests: list[GrantRevisionRequest] = []
 
     async def read_operation_grant_scope(self, *, operation_id: str) -> OperationGrantScope | None:
@@ -68,6 +70,7 @@ class _Dao:
             grant_id="grant-1",
             grant_revision=request.expected_grant_revision + 1,
             grant_state=self.claimed_state,
+            replayed=self.replayed,
         )
 
 
@@ -214,6 +217,18 @@ class TestDaoToolGrantPort:
     async def test_revoking_claim_errors_collapse_to_revoked(self, code: AgentErrorCode) -> None:
         dao = _Dao(_scope(), claim_error=AgentServiceError(code, "denied", "u1/dec-1"))
         assert await _claim(dao) is ToolDispatchVerdict.REVOKED
+
+    async def test_replayed_claim_is_not_a_new_dispatch(self) -> None:
+        """D08-15：CAS 重放（目标态已达成）不是新派发授权，必须 fail-closed。
+
+        两实例并发认领同一决定、或持旧 ``expected_grant_revision`` 重放时，后到者
+        命中 DAO 重放快路径拿到 ``CLAIMED`` 持久事实；若按 CLAIMED 放行即二次
+        外发 MCP，故端口只能回明未知（调用门据此零外发）。
+        """
+
+        dao = _Dao(_scope(), replayed=True)
+        assert await _claim(dao) is ToolDispatchVerdict.UNKNOWN
+        assert len(dao.claim_requests) == 1
 
     async def test_claim_fact_not_claimed_state_is_revoked(self) -> None:
         """DAO 返回非 CLAIMED（如仍为 GRANTED）不得被当作派发成功。"""

@@ -948,7 +948,13 @@ class TestGrantCas:
 
         replay = await dao.claim_tool_dispatch(_grant_request("d-1", expected=1))
 
-        assert replay == first
+        # D08-15：重放只读原事实且显式标记 replayed，调用门据此拒绝二次外发。
+        assert (replay.grant_id, replay.grant_revision, replay.grant_state) == (
+            first.grant_id,
+            first.grant_revision,
+            first.grant_state,
+        )
+        assert first.replayed is False and replay.replayed is True
         rev_after = await _scalar(engine, sa.select(AgentDecision.revision).where(AgentDecision.decision_id == "d-1"))
         assert rev_after == rev_before
         await engine.dispose()
@@ -1039,7 +1045,12 @@ class TestGrantCas:
         )
         first = await dao.revoke_tool_grant(_grant_request("d-1", expected=1))
         replay = await dao.revoke_tool_grant(_grant_request("d-1", expected=1))
-        assert replay == first
+        assert (replay.grant_id, replay.grant_revision, replay.grant_state) == (
+            first.grant_id,
+            first.grant_revision,
+            first.grant_state,
+        )
+        assert first.replayed is False and replay.replayed is True
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_claim_persists_dispatch_operation_id(self, real_embedded_pg: ConnectionInfo) -> None:

@@ -3110,12 +3110,19 @@ class GrantRevisionRequest:
 
 @dataclass(frozen=True)
 class ToolGrantFact:
-    """许可 CAS 结果事实（§9.13）：胜者/重放返回当前事实，败者走 REVISION_CONFLICT。"""
+    """许可 CAS 结果事实（§9.13）：胜者/重放返回当前事实，败者走 REVISION_CONFLICT。
+
+    ``replayed`` 只为真于 grant CAS **重放快路径**（目标态已达成且
+    ``grant_revision == expected + 1``）：该事实只是持久状态的回归读数，
+    **不构成任何新的派发授权**（胜者可能属于另一实例或另一 operation）。
+    调用门必须据此拒绝新派发；新鲜认领（CAS 胜者）恒为 ``False``。
+    """
 
     decision_id: str
     grant_id: str
     grant_revision: int
     grant_state: ToolGrantState
+    replayed: bool = False
 
 
 @dataclass(frozen=True)
