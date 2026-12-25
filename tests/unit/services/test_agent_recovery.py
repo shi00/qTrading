@@ -592,6 +592,119 @@ class TestManualRecovery:
         assert receipt.blocking_reasons == ("no_granted_execution",)
         assert client.resumed == []
 
+    async def test_mixed_batch_grants_pending_items_and_resumes_both(self) -> None:
+        """混合批次：已授权项不重复授予，待授予项提交授权，两类合并后统一复接。"""
+
+        client = _FakeClient(
+            [
+                _Native("agent_leaf:a:r1:n1", "CANCELLED", parent_workflow_id="agent_research:a"),
+                _Native("agent_leaf:c:r1:n1", "CANCELLED", parent_workflow_id="agent_research:c"),
+            ]
+        )
+        registry = _FakeRegistry(
+            registered=(
+                _execution("exec-a", "agent_research:a", owner_epoch=9, run_epoch=9),
+                _execution("exec-b", "agent_research:b", owner_epoch=1, run_epoch=1, stop_reason="user_termination"),
+                _execution("exec-c", "agent_research:c", owner_epoch=1, run_epoch=1),
+                _execution("exec-d", "agent_research:d", owner_epoch=9, run_epoch=9, dispatch_closed=True),
+            ),
+            client_ref=client,
+            grant=RecoveryGrantFact(
+                user_scope="user-1",
+                owner_epoch=9,
+                run_epoch=9,
+                granted_execution_ids=("exec-c",),
+                workflow_ids=("agent_research:c",),
+                blocked=(("exec-d", "epoch_not_advanced"),),
+            ),
+        )
+
+        receipt = await resume_selected_workflows(
+            user_scope="user-1",
+            execution_ids=("exec-a", "exec-b", "exec-c", "exec-d"),
+            owner_epoch=9,
+            run_epoch=9,
+            application_version=_VERSION,
+            client=client,
+            registry=registry,
+        )
+
+        assert receipt.ready is True
+        # 只对需要新代次的项提交授权：已授权项不重复授予，用户终止项不进授权
+        assert [request.execution_ids for request in registry.grant_requests] == [("exec-c", "exec-d")]
+        # 必要叶核对覆盖全部可恢复 root（a/c/d），且全部发生在提交授权之前
+        assert registry.native_list_calls_at_grant == [3]
+        assert receipt.granted_execution_ids == ("exec-a", "exec-c")
+        assert set(receipt.resumed_workflow_ids) == {
+            "agent_leaf:a:r1:n1",
+            "agent_research:a",
+            "agent_leaf:c:r1:n1",
+            "agent_research:c",
+        }
+        # 混合批次不得整体拒掉合法待恢复项，也不得静默复活被拒项
+        assert dict(receipt.blocked) == {"exec-b": "user_termination", "exec-d": "epoch_not_advanced"}
+        assert {"agent_research:b", "agent_research:d"}.isdisjoint(client.resumed)
+
+    async def test_mixed_batch_leaf_failure_grants_nothing(self) -> None:
+        """混合批次的必要叶不可核：零授予、零复接（已授权项也只报不推进）。"""
+
+        client = _FakeClient([])
+        client.list_error = RuntimeError("leaf listing broken")
+        registry = _FakeRegistry(
+            registered=(
+                _execution("exec-a", "agent_research:a", owner_epoch=9, run_epoch=9),
+                _execution("exec-c", "agent_research:c", owner_epoch=1, run_epoch=1),
+            ),
+        )
+
+        receipt = await resume_selected_workflows(
+            user_scope="user-1",
+            execution_ids=("exec-a", "exec-c"),
+            owner_epoch=9,
+            run_epoch=9,
+            application_version=_VERSION,
+            client=client,
+            registry=registry,
+        )
+
+        assert receipt.ready is False
+        assert receipt.blocking_reasons == ("leaf_resolution_failed", "leaf_resolution_failed:RuntimeError")
+        assert registry.grant_requests == []
+        assert client.resumed == []
+        assert receipt.granted_execution_ids == ("exec-a",)
+
+    async def test_all_unrecoverable_selection_is_not_ready_without_grant(self) -> None:
+        """整批不可恢复：不提交授权、不列举、不复接，如实报精确拒绝码。"""
+
+        client = _FakeClient([])
+        registry = _FakeRegistry(
+            registered=(
+                _execution("exec-a", "agent_research:a", stop_reason="user_termination"),
+                _execution("exec-b", "agent_research:b", display_state="partial"),
+                _execution("exec-c", "agent_research:c", display_state="paused"),
+            ),
+        )
+
+        receipt = await resume_selected_workflows(
+            user_scope="user-1",
+            execution_ids=("exec-a", "exec-b", "exec-c"),
+            owner_epoch=9,
+            run_epoch=9,
+            application_version=_VERSION,
+            client=client,
+            registry=registry,
+        )
+
+        assert receipt.ready is False
+        assert receipt.blocking_reasons == ("no_granted_execution",)
+        assert dict(receipt.blocked) == {
+            "exec-a": "user_termination",
+            "exec-b": "already_terminal",
+            "exec-c": "state_unverified",
+        }
+        assert client.list_calls == []
+        assert client.resumed == []
+
     async def test_resolves_necessary_leaves_before_root(self) -> None:
         """R03：必要叶（中断未结案）先于 root 复接；成功/失败叶与未选研究不动。"""
 
@@ -741,25 +854,27 @@ class TestManualRecovery:
         assert isinstance(exc_info.value, asyncio.CancelledError)
         assert client.resumed == []
 
-    async def test_retry_recovers_original_authorization_without_new_grant(self) -> None:
-        """重试沿用同一代次：按登记投影精确查回原授权，不重复授予新代次。"""
+    async def test_retry_authorization_excludes_terminal_and_terminated(self) -> None:
+        """重试沿用同一代次：终态/未核/用户终止即使代次匹配也不得凭旧授权复活。"""
 
-        client = _FakeClient([_Native("agent_leaf:a:r1:n1", "CANCELLED", parent_workflow_id="agent_research:a")])
+        client = _FakeClient(
+            [
+                _Native("agent_leaf:a:r1:n1", "CANCELLED", parent_workflow_id="agent_research:a"),
+                _Native("agent_leaf:e:r1:n1", "CANCELLED", parent_workflow_id="agent_research:e"),
+            ]
+        )
         registry = _FakeRegistry(
             registered=(
                 _execution("exec-a", "agent_research:a", owner_epoch=9, run_epoch=9),
-                _execution("exec-b", "agent_research:b", run_epoch=1, stop_reason="user_termination"),
-                _execution("exec-c", "agent_research:c", run_epoch=1),
-                _execution("exec-d", "agent_research:d", owner_epoch=9, run_epoch=9, dispatch_closed=True),
-                _execution("exec-e", "agent_research:e", run_epoch=1, display_state="ended"),
-                _execution("exec-f", "agent_research:f", run_epoch=1, display_state="unknown"),
+                _execution("exec-b", "agent_research:b", owner_epoch=9, run_epoch=9, stop_reason="user_termination"),
+                _execution("exec-e", "agent_research:e", owner_epoch=9, run_epoch=9, display_state="ended"),
+                _execution("exec-f", "agent_research:f", owner_epoch=9, run_epoch=9, display_state="unknown"),
             ),
-            grant=_granted("exec-a", workflow_ids=("agent_research:a",)),
         )
 
         receipt = await resume_selected_workflows(
             user_scope="user-1",
-            execution_ids=("exec-a", "exec-b", "exec-c", "exec-d", "exec-e", "exec-f"),
+            execution_ids=("exec-a", "exec-b", "exec-e", "exec-f"),
             owner_epoch=9,
             run_epoch=9,
             application_version=_VERSION,
@@ -770,11 +885,10 @@ class TestManualRecovery:
         assert receipt.ready is True
         assert registry.grant_requests == []  # 原授权已存在：不再开新代次
         assert receipt.granted_execution_ids == ("exec-a",)
+        # 终态项的中断叶不得被复接（不凭旧代次复活）
         assert client.resumed == ["agent_leaf:a:r1:n1", "agent_research:a"]
         assert dict(receipt.blocked) == {
             "exec-b": "user_termination",
-            "exec-c": "authorization_mismatch",
-            "exec-d": "dispatch_closed",
             "exec-e": "already_terminal",
             "exec-f": "state_unverified",
         }
