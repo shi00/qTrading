@@ -21,6 +21,7 @@ import asyncio
 import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
+from functools import partial
 from typing import Any
 
 import sqlalchemy as sa
@@ -69,6 +70,51 @@ async def _close_in_pool(runner: SyncRunner, driver_connection: Any) -> None:
         raise
     except Exception as exc:  # 还池失败不得掩盖原始异常/取消
         logger.warning("[AgentMemory] connection close failed: %s", type(exc).__name__)
+
+
+def _return_abandoned_borrow(runner: SyncRunner, borrow: asyncio.Future[Any]) -> None:
+    """借连 Future 的收尾回调：借连期取消后才挂载，借出成功即调度还池（D08-13）。
+
+    ``raw_connection()`` 在 IO 线程执行，事件循环侧的取消只取消等待、不终止线程
+    （``ThreadPoolManager.run_async`` 语义），因此取消时可能仍会成功借出一条连接；
+    若无人归还，``runtime_engine``（``pool_size=4, max_overflow=0``）的池槽会永久
+    泄漏，仅数次取消即打死连接池。本回调把这类「已借出但调用方已放弃」的连接交回池。
+    """
+
+    if borrow.cancelled():
+        return
+    exc = borrow.exception()
+    if exc is not None:
+        logger.warning("[AgentMemory] connection acquisition failed after cancellation: %s", type(exc).__name__)
+        return
+    close_task = asyncio.ensure_future(_close_in_pool(runner, borrow.result()))
+    close_task.add_done_callback(_consume_result)
+
+
+async def _drive_serialized(awaitable: Awaitable[Any]) -> Any:
+    """执行一次驱动调用，且**绝不在其落定前传播取消**（D08-13 定序要求，R2）。
+
+    psycopg 的 ``BEGIN`` / ``COMMIT`` / ``ROLLBACK`` 经线程池执行，事件循环侧的取消
+    只取消等待、线程仍在跑。若此时立刻传播 ``CancelledError``，调用方 ``acquire()``
+    的 ``finally`` 会并发 ``close()`` 同一条 psycopg 连接（跨线程同时操作同一连接）。
+    故取消先记录，等在途驱动调用结束（成功/失败/超时）后再原样传播取消。
+    """
+
+    future = asyncio.ensure_future(awaitable)
+    cancelled: asyncio.CancelledError | None = None
+    while True:
+        try:
+            result = await asyncio.shield(future)
+        except asyncio.CancelledError as exc:
+            if future.done():
+                # 内层已落定（自身被取消或与取消同时完成）：取消优先，内层异常只记日志。
+                _consume_result(future)
+                raise
+            cancelled = exc
+            continue
+        if cancelled is not None:
+            raise cancelled
+        return result
 
 
 def _execute_raw(connection: Any, query: str, params: tuple[Any, ...], fetch: str | None) -> Any:
@@ -140,12 +186,14 @@ class _AsyncDriverTransaction:
         self._runner = runner
 
     async def __aenter__(self) -> _AsyncDriverTransaction:
-        await self._runner(self._transaction.__enter__)
+        # BEGIN 在途被取消时仍需等其落定，避免随后的还池 close() 与之并发（D08-13）。
+        await _drive_serialized(self._runner(self._transaction.__enter__))
         return self
 
     async def __aexit__(self, exc_type: Any, exc: Any, traceback: Any) -> bool:
         # 异常（含 CancelledError）原样交给驱动：回滚后返回 False 让异常继续传播（R2）。
-        await self._runner(self._transaction.__exit__, exc_type, exc, traceback)
+        # 取消时先等回滚线程退出再传播取消，保证 ``close()`` 严格后于 ``__exit__``（D08-13）。
+        await _drive_serialized(self._runner(self._transaction.__exit__, exc_type, exc, traceback))
         return False
 
 
@@ -160,7 +208,14 @@ class PsycopgRawPoolAdapter(PostgresPool):
     async def acquire(self) -> AsyncGenerator[PostgresConnection]:
         """短借一条运行池连接；退出（含异常/取消）即还池。"""
 
-        driver_connection = await self._runner(self._engine.raw_connection)
+        # 借连 Future 必须被 shield：raw_connection 在 IO 线程执行，取消只取消等待，
+        # 线程仍会成功借出连接——此时由完成回调归还，避免池槽永久泄漏（D08-13）。
+        borrow = asyncio.ensure_future(self._runner(self._engine.raw_connection))
+        try:
+            driver_connection = await asyncio.shield(borrow)
+        except asyncio.CancelledError:
+            borrow.add_done_callback(partial(_return_abandoned_borrow, self._runner))
+            raise
         try:
             adapter = _PsycopgConnectionAdapter(driver_connection, self._runner)
             if not isinstance(adapter, PostgresConnection):  # pragma: no cover - 结构协议恒真
