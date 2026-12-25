@@ -3713,7 +3713,7 @@ jobs:
           fi
 
       - name: Create or reuse draft Release (assets uploaded, still unpublished)
-        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5  # v3.0.6
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3  # v3.1.0
         with:
           # draft 对外不可见（仅写权限可见）、不能被标记 latest；失败时留下的只是这个
           # draft，不会被外部当作正式版本。同名资产由 overwrite_files 覆盖（重跑恢复）。
