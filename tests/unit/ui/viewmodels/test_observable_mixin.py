@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any
@@ -1594,3 +1595,155 @@ class TestUpdateState:
         t2.join(timeout=2.0)
         assert not t1.is_alive() and not t2.is_alive()
         assert vm.state.count == 11
+
+
+# ============================================================
+# D09-01：_shutdown_lock 重入死锁 + 跨线程 subscribe 覆写 _owner_tid
+# ============================================================
+
+
+def _flush_pending_in_thread(vm: _DefaultVM, timeout: float = 5.0) -> tuple[threading.Thread, threading.Event]:
+    """在独立线程的独立事件循环内调用 ``_get_loop_or_none()`` 触发 pending flush。
+
+    用线程 + ``join(timeout)`` 而非直接在测试线程调用：一旦 flush 在锁内同步回调
+    订阅者（D09-01 缺陷），重入同一非重入锁会让工作线程永久卡死；此处以
+    ``is_alive()`` / ``finished`` 断言失败收场，不会让整个 pytest 进程挂死
+    （daemon 线程不阻塞解释器退出）。
+    """
+    finished = threading.Event()
+
+    async def _capture() -> None:
+        vm._get_loop_or_none()
+
+    def _worker() -> None:
+        asyncio.run(_capture())
+        finished.set()
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    t.join(timeout=timeout)
+    return t, finished
+
+
+class TestShutdownLockReentrancy:
+    """D09-01：pending flush 期间订阅者重入状态变更方法不得自死锁。"""
+
+    def test_pending_flush_reentrant_set_state_no_deadlock(self):
+        """flush 回调内 ``_set_state`` 不死锁，且重入产生的新快照最终生效。"""
+        vm = _DefaultVM()
+        received: list[str] = []
+
+        def _cb(s: _DummyState) -> None:
+            received.append(s.name)
+            if s.name == "buffered":
+                vm._set_state(name="reentrant")
+
+        with vm._subscribers_lock:
+            vm._subscribers.append(_cb)
+
+        # 无 loop 场景：通知进入 pending 缓冲
+        vm._set_state(name="buffered")
+        assert len(vm._notifier._pending_notifications) == 1
+
+        t, finished = _flush_pending_in_thread(vm)
+        assert not t.is_alive(), "get_loop_or_none 的 pending flush 在 5s 内未返回（同线程自死锁）"
+        assert finished.is_set(), "flush 未正常返回（工作线程抛异常）"
+        assert received == ["buffered", "reentrant"], f"缓冲通知与重入通知应各送达一次, 实际 {received!r}"
+        assert vm.state.name == "reentrant"
+
+    def test_pending_flush_reentrant_subscribe_no_deadlock(self):
+        """flush 回调内 ``subscribe`` 不死锁（订阅同样需要 _shutdown_lock）。"""
+        vm = _DefaultVM()
+        resubscribed: list[bool] = []
+
+        def _cb(s: _DummyState) -> None:
+            if not resubscribed:
+                resubscribed.append(True)
+                vm.subscribe(lambda s2: None)
+
+        with vm._subscribers_lock:
+            vm._subscribers.append(_cb)
+
+        vm._set_state(name="buffered")
+        assert len(vm._notifier._pending_notifications) == 1
+
+        t, finished = _flush_pending_in_thread(vm)
+        assert not t.is_alive(), "get_loop_or_none 的 pending flush 在 5s 内未返回（重入 subscribe 自死锁）"
+        assert finished.is_set(), "flush 未正常返回（工作线程抛异常）"
+        assert resubscribed == [True]
+        assert len(vm._notifier._subscribers) == 2
+
+    def test_pending_flush_reentrant_dispose_no_deadlock(self):
+        """flush 回调内 ``dispose`` 不死锁，且 dispose 语义（disposed/清空订阅）成立。"""
+        vm = _DefaultVM()
+
+        def _cb(s: _DummyState) -> None:
+            vm.dispose()
+
+        with vm._subscribers_lock:
+            vm._subscribers.append(_cb)
+
+        vm._set_state(name="buffered")
+        assert len(vm._notifier._pending_notifications) == 1
+
+        t, finished = _flush_pending_in_thread(vm)
+        assert not t.is_alive(), "get_loop_or_none 的 pending flush 在 5s 内未返回（重入 dispose 自死锁）"
+        assert finished.is_set(), "flush 未正常返回（工作线程抛异常）"
+        assert vm.disposed is True
+        assert vm._notifier._subscribers == []
+
+
+class TestCrossThreadSubscribeOwnership:
+    """D09-01：`_main_loop` 已绑定后，后台线程 subscribe 不得覆写 `_owner_tid`。"""
+
+    @pytest.mark.asyncio
+    async def test_background_thread_subscribe_does_not_override_owner_tid(self):
+        """后台线程（无运行中 loop）subscribe 后 `_owner_tid` 仍为主循环线程。"""
+        vm = _DefaultVM()
+        main_tid = threading.get_ident()
+        loop = asyncio.get_running_loop()
+        vm.subscribe(lambda s: None)
+        assert vm._notifier._owner_tid == main_tid
+        assert vm._notifier._main_loop is loop
+
+        done = threading.Event()
+
+        def _worker() -> None:
+            vm.subscribe(lambda s: None)
+            done.set()
+
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+        assert done.wait(timeout=5.0), "后台线程 subscribe 未在 5s 内返回（疑似死锁）"
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+        assert len(vm._notifier._subscribers) == 2
+        assert vm._notifier._owner_tid == main_tid, "后台线程 subscribe 覆写了 _owner_tid（跨线程误判为同线程）"
+        assert vm._notifier._main_loop is loop
+
+    @pytest.mark.asyncio
+    async def test_background_thread_subscribe_then_set_state_dispatches_on_loop_thread(self):
+        """后台线程 subscribe 后再写 state，通知必须回到 loop 线程送达（不得后台直调）。"""
+        vm = _DefaultVM()
+        main_tid = threading.get_ident()
+        delivered: list[tuple[int, str]] = []
+        vm.subscribe(lambda s: delivered.append((threading.get_ident(), s.name)))
+        assert vm._notifier._main_loop is asyncio.get_running_loop()
+
+        done = threading.Event()
+
+        def _worker() -> None:
+            vm.subscribe(lambda s: None)
+            vm._set_state(name="from_bg")
+            done.set()
+
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+        assert done.wait(timeout=5.0), "后台线程未在 5s 内完成"
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+
+        await asyncio.sleep(0.1)
+        assert delivered, "后台线程写入应经主 loop 送达订阅者"
+        assert delivered[-1][1] == "from_bg"
+        assert delivered[-1][0] == main_tid, "订阅者应在 loop 线程被调用（后台线程直调即跨线程 fast-path 误判）"
