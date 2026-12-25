@@ -24,6 +24,7 @@ from data.persistence.daos.agent_dao import (
     _tool_approval,
     _wire_timestamp_or_none,
 )
+from services.agent_service.tool_boundary import BLOCKED_REASON_SOURCE_DISABLED, DaoToolBoundaryPort
 
 pytestmark = pytest.mark.unit
 
@@ -169,8 +170,53 @@ class TestExecutionCostRefs:
         assert await _dao(_RowConn(rows)).read_execution_cost_refs(user_scope="u1", execution_id="e1") is None
 
 
+def _boundary_row(
+    source_id: str = "s1",
+    source_version: str = "1",
+    *,
+    asset_row: bool = True,
+    read_state: str = "ready",
+    disabled_at: datetime | None = None,
+    tombstoned: bool = False,
+    disabled_inherited: bool = False,
+) -> SimpleNamespace:
+    """边界来源行替身：``source_link LEFT JOIN agent_asset_version`` 的显式列投影。"""
+
+    return SimpleNamespace(
+        source_id=source_id,
+        source_version=source_version,
+        disabled_inherited=disabled_inherited,
+        asset_id=source_id if asset_row else None,
+        read_state=read_state if asset_row else None,
+        disabled_at=disabled_at if asset_row else None,
+        tombstoned=tombstoned if asset_row else None,
+    )
+
+
+#: 五类「不可继续使用」来源行：读态禁用、停用时刻、墓碑化、派生继承禁用、资产版本缺行。
+_BOUNDARY_DISABLED_ROWS = [
+    pytest.param(_boundary_row(read_state="disabled"), id="read_state_disabled"),
+    pytest.param(_boundary_row(disabled_at=datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)), id="disabled_at"),
+    pytest.param(_boundary_row(tombstoned=True), id="tombstoned"),
+    pytest.param(_boundary_row(disabled_inherited=True), id="disabled_inherited"),
+    pytest.param(_boundary_row(asset_row=False), id="missing_asset_row"),
+]
+
+
+class _CountingConn(_RowConn):
+    """记录语句次数的只读连接替身（断言单条 SQL 取齐全部事实）。"""
+
+    def __init__(self, rows: list[Any] | None = None) -> None:
+        super().__init__(rows)
+        self.statements: list[Any] = []
+
+    async def execute(self, statement: Any, params: Any = None) -> Any:
+        self.statements.append(statement)
+        return await super().execute(statement, params)
+
+
 class TestBoundarySourceKeys:
-    """研究边界来源键：活跃集合来自执行谱系边；disabled 取自资产投影。"""
+    """研究边界来源键：单条 outerjoin 取齐边与资产投影；禁用/墓碑/缺行一律 fail-closed。"""
 
     async def test_rejects_blank_identifiers(self) -> None:
         dao = _dao(_RowConn())
@@ -185,15 +231,48 @@ class TestBoundarySourceKeys:
             frozenset(),
         )
 
-    async def test_disabled_projection_marked(self) -> None:
-        rows = [SimpleNamespace(source_id="s1", source_version="1")]
+    async def test_healthy_sources_stay_active(self) -> None:
+        rows = [_boundary_row("s1", "1"), _boundary_row("s2", "2")]
 
-        active, disabled = await _dao(_RowConn(rows, scalar="disabled")).read_boundary_source_keys(
-            user_scope="u1", execution_id="e1"
-        )
+        active, disabled = await _dao(_RowConn(rows)).read_boundary_source_keys(user_scope="u1", execution_id="e1")
 
+        assert active == frozenset({("s1", "1"), ("s2", "2")})
+        assert disabled == frozenset()
+
+    @pytest.mark.parametrize("row", _BOUNDARY_DISABLED_ROWS)
+    async def test_disabled_tombstoned_and_missing_rows_block(self, row: SimpleNamespace) -> None:
+        active, disabled = await _dao(_RowConn([row])).read_boundary_source_keys(user_scope="u1", execution_id="e1")
+
+        # active 语义不变：缺行也不从 active 中移除（只额外标记禁用）。
         assert active == frozenset({("s1", "1")})
         assert disabled == frozenset({("s1", "1")})
+
+    async def test_row_amplification_keeps_any_disabled_link(self) -> None:
+        rows = [_boundary_row("s1", "1"), _boundary_row("s1", "1", disabled_inherited=True), _boundary_row("s2", "1")]
+
+        active, disabled = await _dao(_RowConn(rows)).read_boundary_source_keys(user_scope="u1", execution_id="e1")
+
+        assert active == frozenset({("s1", "1"), ("s2", "1")})
+        assert disabled == frozenset({("s1", "1")})
+
+    async def test_reads_all_facts_in_single_statement(self) -> None:
+        conn = _CountingConn([_boundary_row("s1", "1"), _boundary_row("s2", "2")])
+
+        await _dao(conn).read_boundary_source_keys(user_scope="u1", execution_id="e1")
+
+        assert len(conn.statements) == 1
+        assert "LEFT OUTER JOIN" in str(conn.statements[0])
+
+    @pytest.mark.parametrize("row", _BOUNDARY_DISABLED_ROWS)
+    async def test_tool_boundary_port_blocks_disabled_sources(self, row: SimpleNamespace) -> None:
+        port = DaoToolBoundaryPort(dao=_dao(_RowConn([row])), user_scope="u1", execution_id="e1")
+
+        assert (await port.attest()).blocked_reason == BLOCKED_REASON_SOURCE_DISABLED
+
+    async def test_tool_boundary_port_allows_healthy_sources(self) -> None:
+        port = DaoToolBoundaryPort(dao=_dao(_RowConn([_boundary_row()])), user_scope="u1", execution_id="e1")
+
+        assert (await port.attest()).blocked_reason is None
 
 
 class TestAuthoritativeManifestRead:
