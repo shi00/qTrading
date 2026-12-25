@@ -2248,12 +2248,93 @@ class TestKindSniffing:
             detect_attachment_kind("a.exe", b"MZ")
         assert exc.value.code == "attachment_type_unsupported"
 
-    def test_zip_without_workbook_is_not_xlsx(self) -> None:
+    def test_zip_without_workbook_is_rejected_by_worker(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """父进程只做魔数嗅探；容器身份由 worker 判定，错误码/消息与父进程既有契约一致（I27）。"""
+
         buffer = io.BytesIO()
         with zipfile.ZipFile(buffer, "w") as archive:
             archive.writestr("hello.txt", "x")
+        data = buffer.getvalue()
+        assert detect_attachment_kind("a.xlsx", data) is AttachmentKind.XLSX
+        response = _worker_entry(monkeypatch, data, kind=AttachmentKind.XLSX, selection=Selection(kind="all"))
+        assert response["ok"] is False
+        assert response["error"] == {"code": "attachment_type_mismatch", "message": "content is not an XLSX container"}
+
+
+class TestParentBoundedSniff:
+    """D08-08：父进程只做 O(1) 有界嗅探，完整容器/结构校验下沉 worker（I27 / I74）。"""
+
+    def test_parent_does_not_open_zip_container(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        data = _xlsx_bytes()
+
+        def _forbidden(*args: object, **kwargs: object) -> None:
+            pytest.fail("parent sniff must not parse the ZIP central directory")
+
+        monkeypatch.setattr(zipfile, "ZipFile", _forbidden)
+        assert detect_attachment_kind("a.xlsx", data) is AttachmentKind.XLSX
+
+    def test_non_zip_xlsx_rejected_by_sniff(self) -> None:
         with pytest.raises(AttachmentWorkerError) as exc:
-            detect_attachment_kind("a.xlsx", buffer.getvalue())
+            detect_attachment_kind("a.xlsx", b"not a zip container")
+        assert exc.value.code == "attachment_type_mismatch"
+
+    def test_parent_sniff_does_not_decode_json_tail(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """前 4096 字节合法、尾部非法 UTF-8：父进程不得全量解码，结论由 worker 给出。"""
+
+        data = b'{"a": "' + b"x" * (attachment_worker.JSON_SNIFF_BYTES + 8) + b'\xff"}'
+        assert detect_attachment_kind("a.json", data) is AttachmentKind.JSON
+        response = _worker_entry(monkeypatch, data, kind=AttachmentKind.JSON, selection=Selection(kind="all"))
+        assert response["ok"] is False
+        assert response["error"] == {"code": "invalid_encoding", "message": "JSON is not valid UTF-8 text"}
+
+    def test_multibyte_char_straddling_sniff_boundary_is_accepted(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """多字节字符跨 4096 边界：有界嗅探不得把它误报为非法编码。"""
+
+        limit = attachment_worker.JSON_SNIFF_BYTES
+        prefix = b'{"a":"'
+        encoded = "汉".encode()
+        data = prefix + b"x" * (limit - len(prefix) - 1) + encoded + b'"}'
+        assert data[limit - 1 : limit + 2] == encoded
+        assert detect_attachment_kind("a.json", data) is AttachmentKind.JSON
+        response = _worker_entry(monkeypatch, data, kind=AttachmentKind.JSON, selection=Selection(kind="all"))
+        assert response["ok"] is True
+
+    def test_leading_whitespace_beyond_sniff_window_is_not_rejected(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """前导空白跨越嗅探上限：前缀内无根字符，不得据此误拒合法文件。"""
+
+        data = b" " * (attachment_worker.JSON_SNIFF_BYTES + 8) + b'{"a": 1}'
+        assert detect_attachment_kind("a.json", data) is AttachmentKind.JSON
+        response = _worker_entry(monkeypatch, data, kind=AttachmentKind.JSON, selection=Selection(kind="all"))
+        assert response["ok"] is True
+
+    def test_multi_entry_zip_rejected_by_worker(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """恶意多条目 ZIP：父进程不解析中央目录，条目数上限仍由 worker 拦截。"""
+
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("xl/workbook.xml", "<workbook/>")
+            for index in range(attachment_worker.MAX_XLSX_ENTRIES + 1):
+                archive.writestr(f"junk/{index}.txt", "x")
+        data = buffer.getvalue()
+        assert detect_attachment_kind("a.xlsx", data) is AttachmentKind.XLSX
+        response = _worker_entry(monkeypatch, data, kind=AttachmentKind.XLSX, selection=Selection(kind="all"))
+        assert response["ok"] is False
+        assert response["error"] == {
+            "code": "invalid_structure",
+            "message": "XLSX container entry count exceeds the limit",
+        }
+
+    @pytest.mark.asyncio
+    async def test_end_to_end_zip_without_workbook_reports_mismatch(self) -> None:
+        """真实子进程路径：非 XLSX 容器的结论码与改动前父进程一致（无错误码漂移）。"""
+
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr("hello.txt", "x")
+        # 子进程冷启动的模块导入开销占满默认 30 秒预算（与既有 N40 用例同口径放宽）。
+        worker = SubprocessAttachmentWorker(budget=AttachmentBudget(extract_timeout_s=180.0), timeout_s=180.0)
+        with pytest.raises(AttachmentWorkerError) as exc:
+            await worker.extract(_request(buffer.getvalue(), name="a.xlsx", kind=AttachmentKind.XLSX))
         assert exc.value.code == "attachment_type_mismatch"
 
 
