@@ -8042,8 +8042,11 @@ class AgentDao(BaseDao):
     ) -> Conversation | None:
         """只读加载主回合会话（无记录返回 ``None``，ADR-0020 S2）。
 
-        读取失败显式报 ``PERSISTENCE_UNAVAILABLE``，不静默当作「无历史」（R21）；
-        ``CancelledError`` 原样传播（R2）。
+        已清理会话（``agent_session.cleaned_at`` 非空）一律返回 ``None``：清理后原生
+        正文可能尚未/无法物理回收，读回界面等同把「已清理」伪装成「仍可读」（R21）；
+        旧盘会话没有 ``agent_session`` 行时不当作已清理。读取失败显式报
+        ``PERSISTENCE_UNAVAILABLE``，不静默当作「无历史」（R21）；``CancelledError``
+        原样传播（R2）。
         """
 
         from data.persistence.conversation_store_adapter import build_conversation_store
@@ -8060,6 +8063,16 @@ class AgentDao(BaseDao):
         assert isinstance(engine, AsyncEngine)
         try:
             async with engine.connect() as conn:
+                cleaned_at = (
+                    await conn.execute(
+                        sa.select(AgentSession.cleaned_at).where(
+                            AgentSession.user_scope == scope,
+                            AgentSession.session_id == conversation_id,
+                        )
+                    )
+                ).scalar_one_or_none()
+                if cleaned_at is not None:
+                    return None
                 store = await build_conversation_store(conn)
                 return await store.load(conversation_id, limit=limit, scope=scope)
         except asyncio.CancelledError:
@@ -14266,6 +14279,10 @@ class AgentDao(BaseDao):
         ``cleaned_at`` 非空且 artifact 身份仍在，即确曾交付），不把「已交付但已清理」
         读成「从未交付」。
 
+        D08-01：同一事务内删除集合内会话的原生正文会话（``step_persistence_conv_records``
+        记录连同分支指向、以及不被任何剩余记录/分支/未删子条目引用的孤儿条目与消息）；
+        fork 共享的条目属未清理会话仍在使用，不裸删。
+
         锁序（P1-11）：先锁集合内会话行，再锁已提交 fence 的作业行（``FOR UPDATE``）
         ——与 ``save_draft`` 等新引用写路径的 ``FOR SHARE`` fence 读共享同一稳定锁，
         删除与新引用只能一方先提交；持锁后再核集合外会话对集合内资产的新引用，存在
@@ -14316,6 +14333,9 @@ class AgentDao(BaseDao):
                 identity=f"{user_scope}/cleanup-tombstone",
             )
             if sessions:
+                # D08-01：原生正文会话同事务删除（在会话行/fence 锁之后，锁序与
+                # record_event 的「会话行 → 会话历史 advisory」一致）。
+                await self._delete_cleanup_conversations(conn, user_scope=user_scope, session_ids=sessions)
                 session_scope = list(sessions)
                 session_result = await conn.execute(
                     sa.update(AgentSession)
@@ -14539,6 +14559,32 @@ class AgentDao(BaseDao):
                 touched["agent_body_payload"] = int(payload_result.rowcount or 0)
         return touched
 
+    async def _delete_cleanup_conversations(
+        self,
+        conn: AsyncConnection,
+        *,
+        user_scope: str,
+        session_ids: Sequence[str],
+    ) -> None:
+        """删除集合内会话的原生正文会话记录（ADR-0020；同事务，随外层提交/回滚）。
+
+        只删归属本 ``user_scope`` 或旧盘无 ``scope`` 的记录；归属不符的记录保持原样，
+        由 :meth:`count_cleanup_residual_text` 的非零残留阻断 ``verified``（R21，不跨
+        用户误删）。``store.delete`` 只回收不再被任何剩余记录头、分支指向或未删子条目
+        引用的孤儿条目与消息，fork 共享历史完整保留。``CancelledError`` 原样传播（R2）。
+        """
+
+        from data.persistence.conversation_store_adapter import build_conversation_store
+
+        store = await build_conversation_store(conn)
+        for session_id in session_ids:
+            record = await store.read_record(session_id)
+            if record is None:
+                continue
+            if record.scope is not None and record.scope != user_scope:
+                continue
+            await store.delete(session_id, scope=record.scope)
+
     @staticmethod
     def _normalize_cleanup_values(values: Sequence[str]) -> tuple[str, ...]:
         """非空/去重/排序 + 200 上限；空集合返回 ()，由调用方按准入语义判定。"""
@@ -14632,8 +14678,12 @@ class AgentDao(BaseDao):
 
         只数清理实际改写的正文/载荷列（三种表示 ``body_text``/``model_text``/
         ``search_text`` 及成果/轮次/操作/决定/命令/会话/资产载荷）；清理事件行
-        （``cleanup_changed``）不计入。返回 0 才允许写 ``verified/complete``。
+        （``cleanup_changed``）不计入。D08-01 起同域核验原生会话正文
+        （``step_persistence_conv_records``/``_branches`` 按会话归属的行数）。
+        返回 0 才允许写 ``verified/complete``。
         """
+
+        from data.persistence.conversation_store_adapter import count_conversation_residual_rows
 
         self._check_engine()
         if not user_scope:
@@ -14864,6 +14914,8 @@ class AgentDao(BaseDao):
                     ).scalar_one()
                     or 0
                 )
+                # D08-01：原生会话正文的记录/分支指向按会话归属核验，非零即未清。
+                residual += await count_conversation_residual_rows(conn, conversation_ids=session_scope)
             if assets:
                 asset_scope = list(assets)
                 residual += int(

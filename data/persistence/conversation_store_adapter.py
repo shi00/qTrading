@@ -20,6 +20,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any, Final
 
+import sqlalchemy as sa
 from pydantic_ai.conversation_store import ConversationEntry, ConversationRecord
 from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai_harness.conversation_store import PostgresConversationStore
@@ -29,11 +30,14 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 from core.agent_types import AgentErrorCode, AgentServiceError
 
 __all__ = [
+    "CONVERSATION_BRANCHES_TABLE",
+    "CONVERSATION_RECORDS_TABLE",
     "CONVERSATION_STORE_TABLE",
     "PUBLIC_ENTRY_LINKS_KEY",
     "answer_entry_id",
     "asyncpg_connection",
     "build_conversation_store",
+    "count_conversation_residual_rows",
     "entry_links",
     "prompt_entry_id",
     "write_entry_links",
@@ -41,6 +45,18 @@ __all__ = [
 
 #: harness 会话表前缀（与 step persistence 共前缀；四张表见迁移 0054）。
 CONVERSATION_STORE_TABLE: Final = "step_persistence"
+
+#: 会话记录表（按 ``conversation_id`` 归属会话：删会话即删该行）。
+CONVERSATION_RECORDS_TABLE: Final = "step_persistence_conv_records"
+
+#: 分支指向表（``conversation_id`` + ``entry_id``：随会话记录一起删除，条目本身共享）。
+CONVERSATION_BRANCHES_TABLE: Final = "step_persistence_conv_branches"
+
+#: 清理残留核验的常量 SQL（R4：不拼接；集合经 ``:ids`` 数组参数绑定）。
+_CONVERSATION_RESIDUAL_SQL: Final[tuple[str, ...]] = (
+    "SELECT COUNT(*) FROM step_persistence_conv_records WHERE conversation_id = ANY(:ids)",
+    "SELECT COUNT(*) FROM step_persistence_conv_branches WHERE conversation_id = ANY(:ids)",
+)
 
 #: 会话记录 metadata 中「公开消息 ID → 会话条目 ID」映射的保留键（ADR-0020 S3）。
 #: 公开消息与原生条目各自铸 ID（条目在保存时新铸 uuid7），fork 需要该映射才能
@@ -101,6 +117,22 @@ async def build_conversation_store(connection: AsyncConnection) -> PostgresConve
         table=CONVERSATION_STORE_TABLE,
         media_store=None,
     )
+
+
+async def count_conversation_residual_rows(connection: AsyncConnection, *, conversation_ids: Sequence[str]) -> int:
+    """统计集合内会话在原生会话表的残留行数（``0`` 才允许 ``verified``，R21）。
+
+    只核会话记录与分支指向（二者按 ``conversation_id`` 归属会话，删会话即应归零）；
+    条目与消息是跨会话共享内容（fork 共享同一历史），无法按会话归属计数，其回收由
+    删除侧的「无引用者孤儿」判定保证。SQL 为常量、集合经 ``:ids`` 数组参数绑定（R4）。
+    """
+
+    ids = list(conversation_ids)
+    residual = 0
+    for statement in _CONVERSATION_RESIDUAL_SQL:
+        bound = sa.text(statement).bindparams(sa.bindparam("ids", value=ids, type_=sa.ARRAY(sa.Text)))
+        residual += int((await connection.execute(bound)).scalar_one() or 0)
+    return residual
 
 
 def prompt_entry_id(entries: Sequence[ConversationEntry]) -> str | None:
