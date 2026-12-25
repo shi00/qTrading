@@ -1195,6 +1195,25 @@ def _commit_confirmation_lost(exc: Exception) -> bool:
     return classify_error(exc, "db")["code"] == "interrupted"
 
 
+def _boundary_source_row_disabled(row: Any) -> bool:
+    """边界来源行是否已不可继续使用（I43/I65；任一事实成立即不可用）。
+
+    判据与快照 ``source_disabled`` 限制同源：边 ``disabled_inherited``（上游停用
+    的已知派生闭包）、资产 ``read_state='disabled'``、``disabled_at`` 非空、
+    ``tombstoned``（获准清理）。``asset_id`` 为空表示 ``outerjoin`` 未命中资产
+    版本行——缺行不当作可用（fail-closed）。
+    """
+
+    if row.asset_id is None:
+        return True
+    return (
+        bool(row.disabled_inherited)
+        or row.read_state == ReadState.DISABLED.value
+        or row.disabled_at is not None
+        or bool(row.tombstoned)
+    )
+
+
 class AgentDao(BaseDao):
     """Agent 应用表 DAO（CacheManager.agent_dao）。
 
@@ -13982,8 +14001,15 @@ class AgentDao(BaseDao):
     ) -> tuple[frozenset[tuple[str, str]], frozenset[tuple[str, str]]]:
         """读取研究边界的活跃/禁用来源键（I65 生产策略提供器输入）。
 
-        ``active`` = 该执行输入版已登记的来源版本（``consumer_kind='execution'``
-        谱系边）；``disabled`` = 其中当前投影已禁用的键。只读，不推断未登记来源。
+        ``active`` = 该执行已登记的来源版本（``consumer_kind='execution'`` 谱系边，
+        语义与既往一致：不按输入版过滤）；``disabled`` = 其中当前不可继续使用的键
+        ——边 ``disabled_inherited``、资产 ``read_state='disabled'`` /
+        ``disabled_at`` 非空 / ``tombstoned``，或资产版本行缺失（fail-closed）。
+
+        单条 ``outerjoin`` 一次取齐边与资产投影（消逐来源 N+1）；同一来源键的多条
+        边按「任一条不可用即不可用」合并，行放大不改结论；``outerjoin`` 而非内连接，
+        故缺行来源仍留在 ``active`` 中并被标记禁用（不因缺行缩小活跃集合）。只读，
+        不推断未登记来源。
         """
 
         self._check_engine("research boundary sources")
@@ -13994,30 +14020,36 @@ class AgentDao(BaseDao):
         async with engine.connect() as conn:
             rows = (
                 await conn.execute(
-                    sa.select(AgentSourceLink.source_id, AgentSourceLink.source_version).where(
+                    sa.select(
+                        AgentSourceLink.source_id,
+                        AgentSourceLink.source_version,
+                        AgentSourceLink.disabled_inherited,
+                        AgentAssetVersion.asset_id,
+                        AgentAssetVersion.read_state,
+                        AgentAssetVersion.disabled_at,
+                        AgentAssetVersion.tombstoned,
+                    )
+                    .outerjoin(
+                        AgentAssetVersion,
+                        sa.and_(
+                            AgentSourceLink.user_scope == AgentAssetVersion.user_scope,
+                            AgentSourceLink.source_id == AgentAssetVersion.asset_id,
+                            AgentSourceLink.source_version == AgentAssetVersion.asset_version,
+                        ),
+                    )
+                    .where(
                         AgentSourceLink.user_scope == user_scope,
                         AgentSourceLink.consumer_kind == "execution",
                         AgentSourceLink.consumer_id == execution_id,
                     )
                 )
             ).fetchall()
-            active = frozenset((str(row.source_id), str(row.source_version)) for row in rows)
-            if not active:
-                return active, frozenset()
-            disabled: set[tuple[str, str]] = set()
-            for source_id, source_version in active:
-                state = (
-                    await conn.execute(
-                        sa.select(AgentAssetVersion.read_state).where(
-                            AgentAssetVersion.user_scope == user_scope,
-                            AgentAssetVersion.asset_id == source_id,
-                            AgentAssetVersion.asset_version == source_version,
-                        )
-                    )
-                ).scalar_one_or_none()
-                if state == "disabled":
-                    disabled.add((source_id, source_version))
-        return active, frozenset(disabled)
+        active = frozenset((str(row.source_id), str(row.source_version)) for row in rows)
+        if not active:
+            return active, frozenset()
+        return active, frozenset(
+            (str(row.source_id), str(row.source_version)) for row in rows if _boundary_source_row_disabled(row)
+        )
 
     async def read_cleanup_native_facts(
         self,

@@ -22,7 +22,8 @@ import asyncio
 import uuid
 
 import pytest
-from sqlalchemy import insert, text
+from sqlalchemy import func, insert, text, update
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from core.agent_types import (
     AgentErrorCode,
@@ -50,6 +51,7 @@ from data.persistence.models import (
     AgentSession,
     AgentSourceLink,
 )
+from services.agent_service.tool_boundary import BLOCKED_REASON_SOURCE_DISABLED, DaoToolBoundaryPort
 from tests._helpers import create_test_engine
 from tests._dao_reset import dao_embedded_url, truncate_dao_tables
 
@@ -567,3 +569,110 @@ class TestStopKeepsFrozenSourceFacts:
             await dao.claim_source_versions(_claim("claim-after-stop", (_ref("src-1"),)))
         _expect_error(excinfo, AgentErrorCode.SOURCE_DISABLED)
         await dao.engine.dispose()  # type: ignore[union-attr]
+
+
+# ------------------------------------------------------------------
+# read_boundary_source_keys（边界来源键 fail-closed）
+# ------------------------------------------------------------------
+
+
+async def _seed_execution_source(dao: AgentDao) -> None:
+    """e1 直接消费 src-1@1（健康投影）。"""
+
+    await _seed_session(dao, "u1", "s1")
+    await _seed_execution(dao, "u1", "s1", "e1", "root", "root")
+    await _seed_source(dao, "u1", "src-1")
+    await _seed_link(dao, "u1", "link-1", "src-1", "1", consumer_kind="execution", execution_id="e1")
+
+
+async def _patch_source_projection(dao: AgentDao, **values: object) -> None:
+    """直接改写源资产投影（模拟既有盘上数据：仅置停用时刻或墓碑标记，不动 read_state）。"""
+
+    async with dao.engine.begin() as conn:  # type: ignore[union-attr]  # 测试内直接构造盘上投影
+        await conn.execute(
+            update(AgentAssetVersion)
+            .where(
+                AgentAssetVersion.user_scope == "u1",
+                AgentAssetVersion.asset_id == "src-1",
+                AgentAssetVersion.asset_version == "1",
+            )
+            .values(**values)
+        )
+
+
+async def _dispose(dao: AgentDao) -> None:
+    """释放测试引擎（``AgentDao.engine`` 可空，按类型收窄而非类型压制）。"""
+
+    engine = dao.engine
+    if isinstance(engine, AsyncEngine):
+        await engine.dispose()
+
+
+class TestBoundarySourceKeys:
+    """边界来源键：禁用/墓碑一律 fail-closed，端口 attest 阻断（I43/I65）。"""
+
+    async def test_healthy_source_is_active_and_unblocked(self, real_embedded_pg: ConnectionInfo) -> None:
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
+        await _seed_execution_source(dao)
+
+        active, disabled = await dao.read_boundary_source_keys(user_scope="u1", execution_id="e1")
+        assert active == frozenset({("src-1", "1")})
+        assert disabled == frozenset()
+
+        attestation = await DaoToolBoundaryPort(dao=dao, user_scope="u1", execution_id="e1").attest()
+        assert attestation.blocked_reason is None
+        await _dispose(dao)
+
+    async def test_stop_source_blocks_direct_and_inherited_keys(self, real_embedded_pg: ConnectionInfo) -> None:
+        """禁用后直接消费（e1）与派生消费（e2，仅 ``disabled_inherited``）均阻断。"""
+
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
+        await _seed_graph(dao)
+        await dao.stop_source_use(_stop(source_id="src-1"))
+
+        for execution_id, key in (("e1", ("src-1", "1")), ("e2", ("d-1", "1"))):
+            active, disabled = await dao.read_boundary_source_keys(user_scope="u1", execution_id=execution_id)
+            assert active == frozenset({key})
+            assert disabled == frozenset({key})
+            attestation = await DaoToolBoundaryPort(dao=dao, user_scope="u1", execution_id=execution_id).attest()
+            assert attestation.blocked_reason == BLOCKED_REASON_SOURCE_DISABLED
+        await _dispose(dao)
+
+    async def test_tombstoned_asset_blocks(self, real_embedded_pg: ConnectionInfo) -> None:
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
+        await _seed_execution_source(dao)
+        await _patch_source_projection(dao, tombstoned=True)
+
+        active, disabled = await dao.read_boundary_source_keys(user_scope="u1", execution_id="e1")
+        assert active == frozenset({("src-1", "1")})
+        assert disabled == frozenset({("src-1", "1")})
+        assert (
+            await DaoToolBoundaryPort(dao=dao, user_scope="u1", execution_id="e1").attest()
+        ).blocked_reason == BLOCKED_REASON_SOURCE_DISABLED
+        await _dispose(dao)
+
+    async def test_disabled_at_alone_blocks(self, real_embedded_pg: ConnectionInfo) -> None:
+        """仅停用时刻非空（read_state 仍 ready）也必须阻断：投影缺项不得放行。"""
+
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
+        await _seed_execution_source(dao)
+        await _patch_source_projection(dao, disabled_at=func.now())
+
+        active, disabled = await dao.read_boundary_source_keys(user_scope="u1", execution_id="e1")
+        assert active == frozenset({("src-1", "1")})
+        assert disabled == frozenset({("src-1", "1")})
+        assert (
+            await DaoToolBoundaryPort(dao=dao, user_scope="u1", execution_id="e1").attest()
+        ).blocked_reason == BLOCKED_REASON_SOURCE_DISABLED
+        await _dispose(dao)
+
+    async def test_other_execution_sources_not_leaked(self, real_embedded_pg: ConnectionInfo) -> None:
+        """同域其它执行的来源键不进入本执行边界（不推断未登记来源）。"""
+
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
+        await _seed_graph(dao)
+
+        active, disabled = await dao.read_boundary_source_keys(user_scope="u1", execution_id="e1")
+        assert active == frozenset({("src-1", "1")})
+        assert disabled == frozenset()
+        await _dispose(dao)
