@@ -628,6 +628,23 @@ class _BudgetedInboundStream(httpx2.AsyncByteStream):
         self._guard.structure_depth(self._scanner.feed(value))
 
 
+#: 字节级结构扫描可安全覆盖的声明字符集：UTF-8 的多字节续字节均 ≥ 0x80，不与
+#: ``"`` ``\`` ``{`` ``}`` ``[`` ``]`` 冲突（ASCII 为其子集）；其余声明的编码会让
+#: 「原始字节」与「SDK 按 charset 解码后的文本」结构漂移（如 utf-16 的 NUL 交错使
+#: ``data:`` 前缀失配、GBK 低字节冒充结构字符），前置判定即失效。
+_SCAN_SAFE_CHARSETS = frozenset({"utf-8", "utf8", "us-ascii", "ascii"})
+
+
+def _declared_charset(content_type: str) -> str | None:
+    """返回 ``Content-Type`` 的 ``charset`` 参数（小写、去引号）；未声明返回 ``None``。"""
+
+    for parameter in content_type.split(";")[1:]:
+        name, _, value = parameter.partition("=")
+        if name.strip().lower() == "charset":
+            return value.strip().strip("\"'").lower() or None
+    return None
+
+
 class _GuardedHTTPTransport(httpx2.AsyncBaseTransport):
     """每次 HTTP 发送前的目标核验（``AsyncClient.send`` 的真实传输插入点）。
 
@@ -635,7 +652,8 @@ class _GuardedHTTPTransport(httpx2.AsyncBaseTransport):
     的恢复 GET，在委托底层传输前抛 ``POLICY_DENIED``，**不产生任何字节出站**；
     重定向因此不会被静默跟随（307/308、跨源、新路径的后续请求同样被拒）。
     入站方向同样在此插入：注入 ``inbound`` 时，响应字节先经
-    :class:`_BudgetedInboundStream` 核验，再交给 SDK 解析。
+    :class:`_BudgetedInboundStream` 核验，再交给 SDK 解析；压缩响应与非 UTF-8 声明
+    字符集无法前置核验，抛 ``CAPABILITY_UNVERIFIED`` 而不是按「预算有值」放行。
     """
 
     def __init__(
@@ -686,11 +704,24 @@ class _GuardedHTTPTransport(httpx2.AsyncBaseTransport):
                 "mcp inbound limits cannot be verified on a non-async response stream",
                 self._identity,
             )
+        content_type = response.headers.get("content-type", "")
+        charset = _declared_charset(content_type)
+        if charset is not None and charset not in _SCAN_SAFE_CHARSETS:
+            # SDK 按 charset 解码后再切行/解析，而此处按**原始字节**判定结构：声明非
+            # UTF-8 编码时两者会漂移（``data:`` 前缀失配、括号/引号计数错乱），超深
+            # 载荷将绕过 structure_depth。无法前置核验即拒绝，同压缩响应处置。
+            await response.aclose()
+            self._diagnostics.record("inbound_charset_unverifiable")
+            raise AgentServiceError(
+                AgentErrorCode.CAPABILITY_UNVERIFIED,
+                "mcp inbound limits cannot be verified on a non-UTF-8 response",
+                self._identity,
+            )
         # 与 SDK 同一判据：取分号前的媒体类型精确比较（``mcp.client.streamable_http``
         # 对 ``application/json`` / ``text/event-stream`` 分流，其他类型直接报错）。
         # 用子串匹配会让 ``application/json; x=text/event-stream`` 被误当 SSE 扫描，
         # 从而跳过 JSON 体的深度判定。
-        media_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
+        media_type = content_type.partition(";")[0].strip().lower()
         response.stream = _BudgetedInboundStream(
             stream,
             guard=self._inbound,
