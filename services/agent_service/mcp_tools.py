@@ -24,7 +24,14 @@ operation 并发重复即拒）→ 授权 claim（撤销先胜，携带 schema/�
 只有端口在出站前显式拒绝（``MCPCallNotDispatched``）才判 ``FAILED``（效果确定未发生）。
 取消继续传播（R2）；出站等待期的取消/断连无法确证效果是否发生，按后效未知保留在途归属，
 ``UNKNOWN`` 与出站未确认的归属均保留到所属会话真实退出被确认后才释放（不立即释放占用、
-不放开重连重发，I17/I53）。传输已完成而结果超出留存预算时连接级归属可释放，但结果不可留存。
+不放开重连重发，I17/I53）。
+
+预算超限（``MCPBudgetExceeded``）不属于「无确证」：它是确定的阻断结论，必须穿透调用门
+抵达调用方，使叶运行以 ``BUDGET_BLOCKED`` 终止，不得折成 ``UNKNOWN``（否则阻断失效）。
+归属按族分流（I53）：传输已完成族（解码/单条结果/留存）说明结果已完整到达本端，连接级
+归属可释放、连接继续可用，但结果不可留存；入站中途截断族（接收字节/结构深度）在字节
+未完整到达时即中止，不得视为「已结束」——保留归属并按 fail-closed 拆除该会话，拆会话
+失败/未确认同样不提前释放归属（I17/I53），也不得掩盖预算超限本身。
 真实 jsonschema 适配器与每 send 目的地门仍 needs-spike，不在本轮宣称已验证。
 """
 
@@ -86,6 +93,12 @@ class ToolCallState(Enum):
 
 
 _JSON_SEPARATORS = (",", ":")
+
+#: 传输已完成族：这些预算族在结果载荷**已完整到达本端之后**才判定超限，故超限不改变
+#: 「本次调用的传输已结束」这一事实——连接级在途归属可释放、连接继续可用（结果不可留存）。
+#: 其余族（``receive_bytes`` / ``structure_depth``）在入站流中途截断，字节未完整到达，
+#: 一律按 fail-closed 处理：保留归属并拆会话（D08-07 / I53）。
+_TRANSPORT_COMPLETED_BUDGET_FAMILIES = frozenset({"decoded_bytes", "single_result_bytes", "retention_bytes"})
 
 
 def _canonical_json(value: Any) -> str:
@@ -316,9 +329,17 @@ class MCPToolDispatcher:
             # 所属会话真实退出被确认后统一回收。取消继续传播（R2）。
             self._manager.mark_in_flight_unknown(request.identity, request.operation_id)
             raise
-        except MCPBudgetExceeded:
-            # 传输已完成，仅返回载荷超出留存预算：连接级归属可释放；结果不可留存由异常明示。
-            self._manager.release_in_flight(request.identity, request.operation_id)
+        except MCPBudgetExceeded as exc:
+            # 预算超限是确定的阻断结论，必须穿透（叶运行据此以 BUDGET_BLOCKED 终止），
+            # 不折成「后效未知」的 UNKNOWN；归属按族分流（I53/D08-07）：
+            if exc.family in _TRANSPORT_COMPLETED_BUDGET_FAMILIES:
+                # 结果已完整到达本端后计量超限：连接级归属可释放，连接继续可用。
+                self._manager.release_in_flight(request.identity, request.operation_id)
+            else:
+                # 入站流中途截断（接收字节/结构深度）：字节未完整到达，不得当作已结束，
+                # 保留归属并 fail-closed 拆除该会话，之后仍抛原异常。
+                self._manager.mark_in_flight_unknown(request.identity, request.operation_id)
+                await self._abandon_truncated_session(request.identity, session)
             raise
         except BaseException:
             # 其余逃逸同样不构成「效果确定未发生」的证据：保守保留归属并标后效未知（I53）。
@@ -360,6 +381,30 @@ class MCPToolDispatcher:
         except (TypeError, ValueError, RecursionError):
             return False
 
+    async def _abandon_truncated_session(self, identity: MCPServiceIdentity, session: MCPClientSessionPort) -> None:
+        """入站预算超限后 fail-closed 拆会话：该连接上的字节流已在中途被截断。
+
+        只拆**本次调用所用的那一个**连接：会话已由断线明示移除、或已被断线重连替换时
+        不得按身份盲目拆连接（否则会把后来新建的健康连接拆掉，并把其上的在途调用误拖
+        入后效未知）。会话登记与冻结态随即失效（新调用在 claim 之前即被拒），在途归属
+        保留到 owner 句柄真实退出被确认后才一并回收（I17/I53）。拆除未确认不得掩盖预算
+        超限本身：句柄留在管理器的「关闭未确认」集合中，下次启连前必须确认退出，故此处
+        只放弃本次拆除等待；取消照常传播（R2）。
+        """
+
+        try:
+            registered = self._manager.session(identity)
+        except AgentServiceError:
+            return
+        if registered is not session:
+            return
+        try:
+            await self._manager.mark_session_lost(identity)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return
+
     async def _invoke(
         self,
         session: MCPClientSessionPort,
@@ -377,6 +422,10 @@ class MCPToolDispatcher:
                     deadline_s=deadline_s,
                 )
         except asyncio.CancelledError:
+            raise
+        except MCPBudgetExceeded:
+            # 入站/解码预算超限是确定的阻断结论：必须穿透到调用方（叶运行以 BUDGET_BLOCKED
+            # 终止），不得折成「协议失败」的 UNKNOWN（D08-07）。
             raise
         except MCPCallNotDispatched:
             # 出站前即被拒绝（会话已失效 / 发送前 deadline 已过）：效果确定未发生，判 FAILED（可安全重试）。

@@ -9,17 +9,27 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any, cast
 
 import pytest
 
 from core.agent_types import (
+    AgentErrorCode,
+    AgentServiceError,
     MCPBudgetProfile,
+    MCPReadOnlyAudit,
     MCPServiceIdentity,
     MCPTransportKind,
+    sha256_hex,
 )
-from services.agent_service.mcp import MCPServerConfig, MCPTransportConfig
+from services.agent_service.mcp import (
+    MCPServerConfig,
+    MCPToolDescriptor,
+    MCPTransportConfig,
+    SharedMCPConnectionManager,
+)
 from services.agent_service.mcp_budget import (
     JsonDepthScanner,
     MCPBudgetExceeded,
@@ -29,6 +39,14 @@ from services.agent_service.mcp_budget import (
     measure_json_bytes,
 )
 from services.agent_service.mcp_fastmcp import FastMCPSession, MCPSendGate, MCPSessionDiagnostics
+from services.agent_service.mcp_tools import (
+    MCPToolDispatcher,
+    ToolBoundaryAttestation,
+    ToolCallRequest,
+    ToolCallState,
+    ToolDispatchVerdict,
+    canonical_arguments_digest,
+)
 
 _IDENTITY = MCPServiceIdentity(service_id="svc-local-fs", config_version=1)
 
@@ -323,3 +341,378 @@ class TestPreAllocationMetering:
             await session.call_tool("echo", {"text": "a"}, deadline_s=30)
 
         assert exc.value.family == "decoded_bytes"
+
+
+# ---------------------------------------------------------------------------
+# D08-07：调用门的预算族分流（异常穿透 + 在途归属释放/保留）
+# ---------------------------------------------------------------------------
+
+_FINGERPRINT = sha256_hex(b"impl")
+_EMPTY_SCHEMA = '{"type":"object","properties":{}}'
+_DESCRIPTOR = MCPToolDescriptor("read_file", _EMPTY_SCHEMA)
+_BOUNDARY_DIGEST = sha256_hex(b"boundary")
+
+
+def _dispatcher_profile(**overrides: int | None) -> MCPBudgetProfile:
+    """调用门用例的宽预算：默认各族都不触发，仅被测族收紧。"""
+
+    values: dict[str, int | None] = {
+        "receive_bytes": 10_000,
+        "decoded_bytes": 10_000,
+        "structure_depth": 16,
+        "catalog_items": 10,
+        "catalog_bytes": 10_000,
+        "schema_bytes": 10_000,
+        "single_result_bytes": 10_000,
+        "retention_bytes": 10_000,
+    }
+    values.update(overrides)
+    return MCPBudgetProfile(**values)
+
+
+class _DispatcherStore:
+    def __init__(self, config: MCPServerConfig) -> None:
+        self.config = config
+
+    async def load(self, identity: MCPServiceIdentity) -> MCPServerConfig | None:
+        return self.config if identity == _IDENTITY else None
+
+    async def save(self, config: MCPServerConfig) -> None:
+        self.config = config
+
+    async def delete(self, identity: MCPServiceIdentity) -> bool:
+        return False
+
+
+class _DispatcherProbe:
+    async def probe(self, config: MCPServerConfig) -> str | None:
+        return _FINGERPRINT
+
+
+class _NoFrozenUsers:
+    async def frozen_users(self, identity: MCPServiceIdentity) -> tuple[str, ...]:
+        return ()
+
+
+class _DispatcherSession:
+    """可注入预算异常/关闭失败的会话替身（不触达 SDK/网络）。"""
+
+    def __init__(
+        self,
+        *,
+        raises: BaseException | None = None,
+        result: dict[str, Any] | None = None,
+        close_error: BaseException | None = None,
+    ) -> None:
+        self.raises = raises
+        self.result = result if result is not None else {"content": []}
+        self.close_error = close_error
+        self.calls: list[tuple[str, dict[str, Any], int]] = []
+        self.closed = False
+
+    async def list_tools(self, *, deadline_s: int) -> tuple[MCPToolDescriptor, ...]:
+        return (_DESCRIPTOR,)
+
+    async def call_tool(self, name: str, arguments: dict[str, Any], *, deadline_s: int) -> dict[str, Any]:
+        self.calls.append((name, arguments, deadline_s))
+        if self.raises is not None:
+            raise self.raises
+        return self.result
+
+    async def aclose(self) -> None:
+        if self.close_error is not None:
+            raise self.close_error
+        self.closed = True
+
+
+class _ReconnectingSession(_DispatcherSession):
+    """首次调用期间旧连接断线（``reconnect`` 时再被重连替换），随后才收到入站预算超限。"""
+
+    manager: SharedMCPConnectionManager
+
+    def __init__(self, *, reconnect: bool = True) -> None:
+        super().__init__()
+        self.reconnect = reconnect
+
+    async def call_tool(self, name: str, arguments: dict[str, Any], *, deadline_s: int) -> dict[str, Any]:
+        self.calls.append((name, arguments, deadline_s))
+        await self.manager.mark_session_lost(_IDENTITY)
+        if self.reconnect:
+            await self.manager.connect(_IDENTITY)
+        raise MCPBudgetExceeded("receive_bytes", "svc-local-fs@1")
+
+
+class _DispatcherFactory:
+    """首个会话用于首次启连；提供给 ``replacement`` 时供断线重连再取一个会话。"""
+
+    def __init__(self, session: _DispatcherSession, replacement: _DispatcherSession | None = None) -> None:
+        self.session = session
+        self.replacement = replacement
+        self.opened: list[_DispatcherSession] = []
+
+    async def open(self, config: MCPServerConfig, *, guard: MCPBudgetGuard | None = None) -> _DispatcherSession:
+        if self.replacement is not None and self.opened:
+            self.opened.append(self.replacement)
+            return self.replacement
+        self.opened.append(self.session)
+        return self.session
+
+
+class _PermissiveValidator:
+    def validate(self, schema_json: str, arguments: dict[str, Any]) -> None:
+        return None
+
+
+class _ClaimedGrants:
+    def __init__(self) -> None:
+        self.claims: list[str] = []
+
+    async def claim(
+        self,
+        *,
+        identity: MCPServiceIdentity,
+        tool_name: str,
+        operation_id: str,
+        schema_digest: str,
+        arguments_digest: str,
+        audit_scope_digest: str,
+        boundary_digest: str,
+    ) -> ToolDispatchVerdict:
+        self.claims.append(operation_id)
+        return ToolDispatchVerdict.CLAIMED
+
+
+class _StableBoundary:
+    async def attest(self) -> ToolBoundaryAttestation:
+        return ToolBoundaryAttestation(_BOUNDARY_DIGEST)
+
+
+def _dispatcher_config(budget: MCPBudgetProfile) -> MCPServerConfig:
+    return MCPServerConfig(
+        identity=_IDENTITY,
+        display_name="svc-local-fs",
+        transport=MCPTransportConfig(
+            kind=MCPTransportKind.STREAMABLE_HTTP,
+            url="https://mcp.example.test/tools",
+            http_risk_approved=True,
+        ),
+        budget=budget,
+        audit=MCPReadOnlyAudit(
+            service=_IDENTITY,
+            tool_scope=("read_file",),
+            implementation_fingerprint=_FINGERPRINT,
+            evidence_source="local-executable-inspection",
+            reviewed_at="2026-11-13T00:00:00.000000Z",
+            invalidation_conditions=("executable",),
+        ),
+    )
+
+
+async def _dispatcher(
+    *,
+    session: _DispatcherSession,
+    budget: MCPBudgetProfile,
+    replacement: _DispatcherSession | None = None,
+) -> tuple[MCPToolDispatcher, SharedMCPConnectionManager, _ClaimedGrants]:
+    manager = SharedMCPConnectionManager(
+        store=_DispatcherStore(_dispatcher_config(budget)),
+        factory=_DispatcherFactory(session, replacement),
+        probe=_DispatcherProbe(),
+        usage=_NoFrozenUsers(),
+    )
+    await manager.connect(_IDENTITY)
+    grants = _ClaimedGrants()
+    dispatcher = MCPToolDispatcher(
+        manager=manager,
+        validator=_PermissiveValidator(),
+        grants=grants,
+        boundary=_StableBoundary(),
+    )
+    return dispatcher, manager, grants
+
+
+def _request(operation_id: str = "op-1", *, connection_generation: int = 1) -> ToolCallRequest:
+    arguments: dict[str, Any] = {"path": "a.txt"}
+    return ToolCallRequest(
+        identity=_IDENTITY,
+        tool_name="read_file",
+        arguments=arguments,
+        arguments_digest=canonical_arguments_digest(arguments),
+        catalog=(_DESCRIPTOR,),
+        role_tools=("read_file",),
+        request_tools=("read_file",),
+        permission_tools=("read_file",),
+        operation_id=operation_id,
+        connection_generation=connection_generation,
+        boundary_digest=_BOUNDARY_DIGEST,
+    )
+
+
+class TestDispatcherBudgetFamilyRouting:
+    """D08-07：预算超限必须穿透到调用方（叶运行以 BUDGET_BLOCKED 终止），
+
+    并严格按族分流在途归属：传输已完成族释放归属、连接继续可用；入站中途截断族
+    保留归属并按 fail-closed 拆会话（I53）。
+    """
+
+    async def test_decoded_bytes_exceeded_propagates_and_releases_ownership(self) -> None:
+        session = _DispatcherSession(raises=MCPBudgetExceeded("decoded_bytes", "svc-local-fs@1"))
+        dispatcher, manager, _grants = await _dispatcher(session=session, budget=_dispatcher_profile())
+
+        with pytest.raises(MCPBudgetExceeded) as exc:
+            await dispatcher.call(_request())
+
+        assert exc.value.family == "decoded_bytes"
+        # 穿透为 BUDGET_BLOCKED：调用方（ToolRuntime）据此终止叶运行，而非折成 UNKNOWN 结果。
+        assert exc.value.code is AgentErrorCode.BUDGET_BLOCKED
+        assert [call[0] for call in session.calls] == ["read_file"]
+        # 传输已完成（结果已完整到达本端后计量超限）：归属释放，连接继续可用。
+        assert manager.in_flight_operations(_IDENTITY) == ()
+        assert manager.is_connected(_IDENTITY) is True
+        assert session.closed is False
+
+    async def test_single_result_bytes_exceeded_propagates_and_releases_ownership(self) -> None:
+        session = _DispatcherSession(result={"content": [{"type": "text", "text": "x" * 100}]})
+        dispatcher, manager, _grants = await _dispatcher(
+            session=session, budget=_dispatcher_profile(single_result_bytes=10)
+        )
+
+        with pytest.raises(MCPBudgetExceeded) as exc:
+            await dispatcher.call(_request())
+
+        assert exc.value.family == "single_result_bytes"
+        assert exc.value.code is AgentErrorCode.BUDGET_BLOCKED
+        assert manager.in_flight_operations(_IDENTITY) == ()
+        assert manager.is_connected(_IDENTITY) is True
+        assert session.closed is False
+
+    async def test_retention_bytes_exceeded_propagates_and_releases_ownership(self) -> None:
+        session = _DispatcherSession()
+        dispatcher, manager, _grants = await _dispatcher(session=session, budget=_dispatcher_profile(retention_bytes=5))
+
+        with pytest.raises(MCPBudgetExceeded) as exc:
+            await dispatcher.call(_request())
+
+        assert exc.value.family == "retention_bytes"
+        assert exc.value.code is AgentErrorCode.BUDGET_BLOCKED
+        assert manager.in_flight_operations(_IDENTITY) == ()
+        assert manager.is_connected(_IDENTITY) is True
+        assert session.closed is False
+
+    async def test_receive_bytes_exceeded_retains_ownership_and_tears_down_session(self) -> None:
+        session = _DispatcherSession(raises=MCPBudgetExceeded("receive_bytes", "svc-local-fs@1"))
+        dispatcher, manager, _grants = await _dispatcher(session=session, budget=_dispatcher_profile())
+
+        with pytest.raises(MCPBudgetExceeded) as exc:
+            await dispatcher.call(_request())
+
+        assert exc.value.family == "receive_bytes"
+        assert exc.value.code is AgentErrorCode.BUDGET_BLOCKED
+        # 流中途截断：fail-closed 拆会话（连接随即不再登记，新派发在 gate 前被拒）。
+        assert session.closed is True
+        assert manager.is_connected(_IDENTITY) is False
+        # 归属在 owner 句柄真实退出被确认后才清（此处关闭已确认，故为空）。
+        assert manager.in_flight_operations(_IDENTITY) == ()
+
+    async def test_structure_depth_exceeded_retains_ownership_and_tears_down_session(self) -> None:
+        session = _DispatcherSession(raises=MCPBudgetExceeded("structure_depth", "svc-local-fs@1"))
+        dispatcher, manager, _grants = await _dispatcher(session=session, budget=_dispatcher_profile())
+
+        with pytest.raises(MCPBudgetExceeded) as exc:
+            await dispatcher.call(_request())
+
+        assert exc.value.family == "structure_depth"
+        assert exc.value.code is AgentErrorCode.BUDGET_BLOCKED
+        assert session.closed is True
+        assert manager.is_connected(_IDENTITY) is False
+        assert manager.in_flight_operations(_IDENTITY) == ()
+
+    async def test_unconfirmed_session_close_keeps_ownership_and_surfaces_budget_error(self) -> None:
+        """关闭未确认：归属仍保留（I17/I53），且关闭失败不得掩盖预算超限本身。"""
+
+        session = _DispatcherSession(
+            raises=MCPBudgetExceeded("receive_bytes", "svc-local-fs@1"),
+            close_error=RuntimeError("close failed"),
+        )
+        dispatcher, manager, _grants = await _dispatcher(session=session, budget=_dispatcher_profile())
+
+        with pytest.raises(MCPBudgetExceeded) as exc:
+            await dispatcher.call(_request())
+
+        assert exc.value.family == "receive_bytes"
+        assert session.closed is False
+        assert manager.is_connected(_IDENTITY) is False
+        assert manager.in_flight_operations(_IDENTITY) == ("op-1",)
+
+    async def test_cancellation_during_session_teardown_propagates(self) -> None:
+        """拆会话期间被取消：``CancelledError`` 原样传播（R2），不折成预算异常。"""
+
+        session = _DispatcherSession(
+            raises=MCPBudgetExceeded("structure_depth", "svc-local-fs@1"),
+            close_error=asyncio.CancelledError(),
+        )
+        dispatcher, _manager, _grants = await _dispatcher(session=session, budget=_dispatcher_profile())
+
+        with pytest.raises(asyncio.CancelledError) as cancelled:
+            await dispatcher.call(_request())
+
+        # 取消优先于预算异常传播：不得折成 BUDGET_BLOCKED，也不得伪装成已关闭。
+        assert not isinstance(cancelled.value, MCPBudgetExceeded)
+        assert session.closed is False
+
+    async def test_teardown_skips_connection_replaced_during_failed_call(self) -> None:
+        """本次调用期间连接已被断线重连替换：不得把新连接当作坏连接拆掉。"""
+
+        replacement = _DispatcherSession()
+        lost = _ReconnectingSession()
+        dispatcher, manager, _grants = await _dispatcher(
+            session=lost, budget=_dispatcher_profile(), replacement=replacement
+        )
+        lost.manager = manager
+
+        with pytest.raises(MCPBudgetExceeded) as exceeded:
+            await dispatcher.call(_request())
+
+        assert exceeded.value.family == "receive_bytes"
+        # 新连接不受影响：仍登记且未被关闭，后续调用可正常派发到它。
+        assert manager.is_connected(_IDENTITY) is True
+        assert replacement.closed is False
+        assert lost.closed is True
+
+        outcome = await dispatcher.call(_request("op-2", connection_generation=2))
+
+        assert outcome.state is ToolCallState.COMPLETED
+        assert [call[0] for call in replacement.calls] == ["read_file"]
+
+    async def test_teardown_is_skipped_when_session_already_lost(self) -> None:
+        """会话已在本次调用期间断线明示移除：不重复拆除，预算超限仍穿透。"""
+
+        lost = _ReconnectingSession(reconnect=False)
+        dispatcher, manager, _grants = await _dispatcher(session=lost, budget=_dispatcher_profile())
+        lost.manager = manager
+
+        with pytest.raises(MCPBudgetExceeded) as exceeded:
+            await dispatcher.call(_request())
+
+        assert exceeded.value.family == "receive_bytes"
+        assert manager.is_connected(_IDENTITY) is False
+        assert lost.closed is True
+
+    async def test_inbound_exceeded_blocks_next_dispatch_on_torn_down_connection(self) -> None:
+        """拆会话后同一调用门不得再派发到该连接（零 claim/零外发，fail-closed）。"""
+
+        session = _DispatcherSession(raises=MCPBudgetExceeded("receive_bytes", "svc-local-fs@1"))
+        dispatcher, _manager, grants = await _dispatcher(session=session, budget=_dispatcher_profile())
+
+        with pytest.raises(MCPBudgetExceeded) as exceeded:
+            await dispatcher.call(_request())
+
+        assert exceeded.value.family == "receive_bytes"
+        assert exceeded.value.code is AgentErrorCode.BUDGET_BLOCKED
+
+        with pytest.raises(AgentServiceError) as refused:
+            await dispatcher.call(_request("op-2"))
+
+        assert refused.value.code is AgentErrorCode.CONFIG_UNAVAILABLE
+        assert grants.claims == ["op-1"]
+        assert [call[0] for call in session.calls] == ["read_file"]
