@@ -465,6 +465,21 @@ class _ApprovedHTTPTarget:
         return None
 
 
+#: SSE 行终止符（规范只有 ``\r\n`` / ``\r`` / ``\n`` 三种，与 SDK 的 ``httpx_sse``
+#: ``SSELineDecoder`` 切分一致）。
+_LF = 0x0A
+#: ``data:`` 字段前缀：行首至多缓冲该长度即可判定本行是否承载载荷（D08-06）。
+_DATA_FIELD = b"data:"
+#: ``_find_line_end`` 的宽度哨兵：``\r`` 位于块尾、无法判定是 CR 还是 CRLF 的前半。
+_UNRESOLVED = -1
+
+#: SSE 行状态机（D08-06）：进入 ``data:`` 载荷后按块增量计入结构深度。
+_LINE_START = 0  # 行首：至多缓冲 ``data:`` 前缀长度用于判定字段名
+_LINE_SKIP = 1  # 注释行或非 ``data`` 字段行：本行余下字节不参与深度判定
+_LINE_DATA = 2  # ``data:`` 载荷：逐段 feed 扫描器并校验 structure_depth
+_LINE_AFTER_CR = 3  # 上一行以孤立 ``\r`` 结束：下一字节若是 ``\n`` 属同一终止符
+
+
 class _BudgetedInboundStream(httpx2.AsyncByteStream):
     """SDK 解析前的入站字节核验（大帧 / 深 JSON 的真实插入点）。
 
@@ -477,7 +492,9 @@ class _BudgetedInboundStream(httpx2.AsyncByteStream):
     - JSON 响应：整块连续扫描，同一文档跨块时状态必须连续；
     - ``text/event-stream``：只扫描 ``data:`` 字段载荷（跳过注释行与 ``event`` /
       ``id`` / ``retry`` 字段），同一事件内多行 ``data`` 连续累计，空行（事件边界）
-      复位扫描器——注释或上一事件里的未闭合引号不得污染后续事件。
+      复位扫描器——注释或上一事件里的未闭合引号不得污染后续事件。载荷**在到达时即
+      分段判定**（不等行终止符），故跨块的单行超深 ``data:`` 与 EOF 无尾随换行同样
+      在交付前拒绝（D08-06）。
     """
 
     def __init__(self, inner: httpx2.AsyncByteStream, *, guard: MCPBudgetGuard, sse: bool = False) -> None:
@@ -486,6 +503,7 @@ class _BudgetedInboundStream(httpx2.AsyncByteStream):
         self._sse = sse
         self._scanner = JsonDepthScanner()
         self._line_buffer = b""
+        self._line_state = _LINE_START
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
         async for chunk in self._inner:
@@ -495,31 +513,92 @@ class _BudgetedInboundStream(httpx2.AsyncByteStream):
             else:
                 self._guard.structure_depth(self._scanner.feed(chunk))
             yield chunk
+        self._flush_event_stream()
 
     async def aclose(self) -> None:
+        self._flush_event_stream()
         await self._inner.aclose()
 
     # -- SSE 扫描 -----------------------------------------------------------
 
     def _scan_event_stream(self, chunk: bytes) -> None:
-        """逐行扫描 SSE：仅 ``data:`` 载荷计入深度，空行（事件边界）复位。"""
+        """推进 SSE 行状态机：``data:`` 载荷在本块 ``yield`` 之前即计入结构深度。
+
+        只按行终止符整行扫描会留出漏扫窗口：跨多块的单行超深 ``data:`` 在判定之前
+        已被交付下游 SDK，EOF 无尾随换行时更是整行跳过（D08-06）。故进入载荷后立即
+        分段 :meth:`JsonDepthScanner.feed`；行首至多缓冲 :data:`_DATA_FIELD` 长度用于
+        判定字段名，非 ``data`` 行的余下字节直接丢弃（不留无界缓冲）。
+        """
 
         buffer = self._line_buffer + chunk
-        start = 0
+        self._line_buffer = b""
+        pos = 0
         length = len(buffer)
-        while start < length:
-            terminator = self._find_line_end(buffer, start)
+        while pos < length:
+            if self._line_state == _LINE_AFTER_CR:
+                # 上一行以孤立 ``\r`` 结束（行已成立，不是事件边界）：本块首字节若是
+                # ``\n`` 与之同属一个终止符，不得当作空行而复位累计深度。
+                if buffer[pos] == _LF:
+                    pos += 1
+                self._line_state = _LINE_START
+                continue
+            terminator = self._find_line_end(buffer, pos)
             if terminator is None:
-                break
-            index, width = terminator
-            self._scan_event_line(buffer[start:index])
-            start = index + width
-        self._line_buffer = buffer[start:]
+                self._consume_unterminated(buffer[pos:])
+                return
+            stop, width = terminator
+            if self._line_state == _LINE_DATA:
+                self._feed_payload(buffer[pos:stop])
+            elif self._line_state == _LINE_START:
+                self._scan_event_line(buffer[pos:stop])
+            if width == _UNRESOLVED:
+                self._line_state = _LINE_AFTER_CR  # 行已在 CR 处结束，LF 待下一块判定
+                return
+            pos = stop + width
+            self._line_state = _LINE_START
+
+    def _consume_unterminated(self, tail: bytes) -> None:
+        """本块内无行终止符：``data:`` 载荷立即判定，行首残片至多缓冲前缀长度。"""
+
+        if self._line_state == _LINE_DATA:
+            self._feed_payload(tail)
+            return
+        if self._line_state == _LINE_SKIP:
+            return  # 非 data 行余下内容不参与判定：丢弃而不是缓冲到行终止符
+        if len(tail) >= len(_DATA_FIELD):
+            if tail.startswith(_DATA_FIELD):
+                self._line_state = _LINE_DATA
+                self._feed_payload(tail[len(_DATA_FIELD) :])
+            else:
+                self._line_state = _LINE_SKIP
+            return
+        if _DATA_FIELD.startswith(tail):
+            self._line_buffer = tail  # 仍可能是 ``data:`` 前缀：等下一块再判定
+            return
+        self._line_state = _LINE_SKIP  # 前缀已不符：确定不是 data 行
+
+    def _feed_payload(self, value: bytes) -> None:
+        """把 ``data:`` 载荷的一段计入结构深度（前导单空格对结构性字节无影响）。"""
+
+        if value:
+            self._guard.structure_depth(self._scanner.feed(value))
+
+    def _flush_event_stream(self) -> None:
+        """流结束/关闭：清掉不可判定的行残片。
+
+        载荷在到达时即已分段判定，故此处**无待冲刷载荷**（EOF 无尾随换行已在块内
+        拦截）；残留只会是不足 ``data:`` 前缀长度的行首字节或非 data 行状态。
+        """
+
+        self._line_buffer = b""
+        self._line_state = _LINE_START
 
     @staticmethod
     def _find_line_end(buffer: bytes, start: int) -> tuple[int, int] | None:
-        """返回 (行终止符位置, 长度)；``\\r`` 是块尾且无法判定 CR/CRLF 时返回 ``None``。
+        """返回 (行终止符位置, 宽度)；本块无终止符返回 ``None``。
 
+        宽度为 :data:`_UNRESOLVED` 表示 ``\\r`` 位于块尾、无法判定是 CR 还是 CRLF 的
+        前半（等价于 ``httpx_sse.SSELineDecoder`` 把块尾 ``\\r`` 推到下一轮的做法）。
         ``\\r`` 也是合法行终止符（SSE 规范）：若只按 ``\\n`` 切行，``\\r`` 会被并入
         下一行并可能把 ``data:`` 行误判为注释（前缀变成 ``:``），从而跳过深度判定。
         """
@@ -530,8 +609,8 @@ class _BudgetedInboundStream(httpx2.AsyncByteStream):
             return None
         if line_feed < 0 or (0 <= carriage_return < line_feed):
             if carriage_return + 1 >= len(buffer):
-                return None  # 可能是 CRLF 的前半：等下一块再判定
-            return (carriage_return, 2 if buffer[carriage_return + 1] == 0x0A else 1)
+                return (carriage_return, _UNRESOLVED)  # 可能是 CRLF 的前半：等下一块
+            return (carriage_return, 2 if buffer[carriage_return + 1] == _LF else 1)
         return (line_feed, 1)
 
     def _scan_event_line(self, line: bytes) -> None:
