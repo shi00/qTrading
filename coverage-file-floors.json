@@ -1,9 +1,9 @@
 {
   "schema_version": 2,
-  "baseline_commit": "bbe95f6a48b210adfbb120abfb00aeefcb6dbbe0",
-  "source_tree_sha": "01f265d8421a865b94f5c78fb18d3fac39b60029324eba07edf0a2e6524c87f2",
-  "updated_at": "2026-12-25T04:57:30Z",
-  "updated_by_run": "https://github.com/shi00/qTrading/actions/runs/51727162257",
+  "baseline_commit": "e2928f0f49708d9c18aeb0fde87599a88e79df04",
+  "source_tree_sha": "96be20c44849906cda76f04be30db5247e2b431133eb85c9693477a5a24f04bf",
+  "updated_at": "2026-12-25T07:07:27Z",
+  "updated_by_run": "https://github.com/shi00/qTrading/actions/runs/51743293288",
   "noise_margin_bp": 20,
   "step_bp": 50,
   "floors": {},
@@ -73,7 +73,7 @@
       "missing": 88
     },
     "services/agent_service/mcp_fastmcp.py": {
-      "bp": 8400,
+      "bp": 8450,
       "missing": 93
     },
     "services/agent_service/skill_workspace.py": {
