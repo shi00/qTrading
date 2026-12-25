@@ -127,13 +127,13 @@ class _Service:
         return self.stop_receipt
 
 
-def _record() -> CleanupJobRecord:
+def _record(*, preview_digest: str = "b" * 64, expected_revision: int = 7) -> CleanupJobRecord:
     return CleanupJobRecord(
         user_scope=_USER_SCOPE,
         cleanup_job_id="ui-cleanup:s-1",
         owner_ref="owner",
-        preview_digest="b" * 64,
-        expected_revision=7,
+        preview_digest=preview_digest,
+        expected_revision=expected_revision,
         exact_ids=("wf-1", "wf-2"),
         phase=CleanupPhase.PREPARED,
         fence_committed=False,
@@ -257,6 +257,8 @@ async def test_cleanup_preview_then_explicit_confirm_returns_receipt() -> None:
     preview = vm.state.cleanup_preview
     assert isinstance(preview, CleanupPreviewView)
     assert preview.exact_count == 2
+    assert preview.preview_digest == "b" * 64
+    assert preview.expected_revision == 7
     assert vm.state.usage is not None
     assert vm.state.usage.exact_bytes is None
     assert execution.commands == []
@@ -268,9 +270,29 @@ async def test_cleanup_preview_then_explicit_confirm_returns_receipt() -> None:
 
     assert len(execution.commands) == 1
     assert execution.commands[0].preview_digest == "b" * 64
+    assert execution.commands[0].expected_revision == 7
     assert vm.state.cleanup_receipt is not None
     assert vm.state.cleanup_receipt.verified is True
     assert vm.state.cleanup_preview is None
+
+
+async def test_cleanup_confirm_passes_preview_facts_not_reloaded_record() -> None:
+    """预览后库内事实变更，VM 仍回传用户确认时看到的原摘要/修订（不重读覆盖）。"""
+
+    store = _Store(_record())
+    execution = _Execution()
+    vm = _view_model(_Service(), cleanup=HistoryCleanupGateway(store=store, execution=execution))
+    await vm.open_session("s-1")
+
+    await vm.begin_cleanup()
+    assert vm.state.cleanup_preview is not None
+    store.record = _record(preview_digest="e" * 64, expected_revision=9)
+
+    await vm.confirm_cleanup(True)
+
+    assert len(execution.commands) == 1
+    assert execution.commands[0].preview_digest == "b" * 64
+    assert execution.commands[0].expected_revision == 7
 
 
 async def test_cleanup_without_prepared_job_is_blocked_not_forced() -> None:
