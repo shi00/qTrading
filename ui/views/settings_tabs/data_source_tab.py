@@ -1204,12 +1204,16 @@ def DataSourceTab(show_snack_callback: Callable) -> ft.Container:
         if page is not None and callback is not None:
             page.run_task(callback)
 
-    # --- Mount: recover stale state + refresh scheduler status + reload tushare config ---
+    # --- Mount: recover stale state + refresh scheduler status + load tushare config ---
     def _on_mount() -> None:
         vm.recover_stale_state()
         # D7-6: 首帧拉取调度状态快照 (纯内存读, 不阻塞主循环)。
         vm.refresh_scheduler_status()
-        tushare_vm.reload_config()
+        # D09-08: 已持久化 token/tier（含 Keyring 读取）经 page.run_task 异步加载
+        # (R16: 挂载期不得同步执行 Keyring IO，否则冻结 Flet 主循环)。
+        page = _get_page()
+        if page is not None:
+            page.run_task(tushare_vm.load_config)
 
     ft.use_effect(_on_mount, dependencies=[])
 

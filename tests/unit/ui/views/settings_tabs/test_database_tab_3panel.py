@@ -42,6 +42,8 @@ class _FakeDatabaseVM:
 
         self.state = DatabaseConfigState()
         self.reload_config = MagicMock()
+        # D09-08: 挂载期异步配置加载（构造期不再同步读 Keyring）
+        self.load_config = AsyncMock(return_value=True)
         self.dispose_called = False
         self.load_show_advanced = MagicMock(return_value=False)
         self.save_show_advanced = AsyncMock()
@@ -82,7 +84,7 @@ def _render_tab(
     *,
     db_show_advanced: bool = False,
     mode_resolution: Any = None,
-) -> tuple[Any, dict[str, MagicMock], Any]:
+) -> tuple[Any, dict[str, Any], Any]:
     """渲染 DatabaseTab, 返回 (result, mock_components, component)。
 
     mode_resolution: UIR-F15-001 模式身份（None 时按内置模式默认渲染）。
@@ -107,7 +109,7 @@ def _render_tab(
         from ui.viewmodels.database_config_panel_view_model import DatabaseConfigState
 
         fake_vm.state = DatabaseConfigState(mode_resolution=mode_resolution)
-    mock_components: dict[str, MagicMock] = {}
+    mock_components: dict[str, Any] = {}
 
     with (
         patch.object(mod, "EmbeddedStatusCard") as mock_esc,
@@ -127,6 +129,7 @@ def _render_tab(
         mock_components["database_config_vm_cls"] = mock_vm_cls
         mock_components["load_config_mock"] = fake_vm.load_show_advanced
         mock_components["save_config_mock"] = fake_vm.save_show_advanced
+        mock_components["config_vm"] = fake_vm
 
     return result, mock_components, component
 
@@ -223,6 +226,12 @@ class TestDatabaseTab3Panel:
         assert mocks["external_pg_form"].call_count >= 1, (
             "use_effect 应从 AppConfig 读取 db_show_advanced=True 并触发 ExternalPgForm 渲染"
         )
+
+    def test_mount_triggers_async_config_load(self, mock_i18n_state: Any, mock_app_colors_state: Any) -> None:
+        """D09-08: 挂载 effect 经 page.run_task 触发异步配置加载（构造期不再同步读 Keyring）。"""
+        _, mocks, _ = _render_tab(db_show_advanced=False)
+
+        assert mocks["config_vm"].load_config.call_count >= 1
 
     def test_offline_maintenance_link_section_renders(self, mock_i18n_state: Any, mock_app_colors_state: Any) -> None:
         """DoD 6: 渲染含"离线维护工具"文本。"""
