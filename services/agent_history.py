@@ -90,7 +90,7 @@ class CleanupOutcome:
 
 
 class HistoryCleanupGateway:
-    """清理作业预览/确认门面：作业缺失显式失败，确认必须显式且复用原预览。"""
+    """清理作业预览/确认门面：作业缺失显式失败，确认必须显式且回传用户确认时的预览。"""
 
     def __init__(self, store: CleanupJobStorePort, execution: CleanupExecutionPort) -> None:
         self._store = store
@@ -113,26 +113,47 @@ class HistoryCleanupGateway:
         *,
         command_id: str,
         confirmed: bool,
+        preview_digest: str | None = None,
+        expected_revision: int | None = None,
     ) -> CleanupOutcome:
-        """显式确认后执行清理；准入未通过由 ``CleanupService`` 抛出，不吞错。"""
+        """显式确认后执行清理；准入未通过由 ``CleanupService`` 抛出，不吞错。
+
+        确认绑定**用户当时看到的**预览摘要与修订：缺失或非法一律
+        ``INPUT_INVALID`` 且零副作用。本入口不回读作业补填——回读会让
+        ``CleanupService`` 的双重 CAS 恒真，用户确认集合 A 后可能删掉已变更
+        的集合 B。
+        """
 
         # 惰性导入：UI 导入本模块不得初始化 Agent 运行时（N01 可选依赖契约）。
         from services.agent_service.cleanup import CleanupConfirmCommand
 
+        label = f"{user_scope}/{cleanup_job_id}"
         if not confirmed:
             raise AgentServiceError(
                 AgentErrorCode.INPUT_INVALID,
                 "cleanup requires explicit confirmation",
-                f"{user_scope}/{cleanup_job_id}",
+                label,
             )
-        record = await self._load(user_scope, cleanup_job_id)
+        self._require_identity(user_scope, cleanup_job_id)
+        if not preview_digest:
+            raise AgentServiceError(
+                AgentErrorCode.INPUT_INVALID,
+                "preview_digest from the confirmed preview is required",
+                label,
+            )
+        if expected_revision is None or expected_revision < 0:
+            raise AgentServiceError(
+                AgentErrorCode.INPUT_INVALID,
+                "expected_revision from the confirmed preview is required",
+                label,
+            )
         receipt = await self._execution.confirm_and_execute(
             CleanupConfirmCommand(
                 user_scope=user_scope,
                 cleanup_job_id=cleanup_job_id,
                 command_id=command_id,
-                preview_digest=record.preview_digest,
-                expected_revision=record.expected_revision,
+                preview_digest=preview_digest,
+                expected_revision=expected_revision,
                 confirmed=True,
             )
         )
@@ -144,11 +165,15 @@ class HistoryCleanupGateway:
             tombstoned=tuple(sorted(receipt.tombstoned.items())),
         )
 
-    async def _load(self, user_scope: str, cleanup_job_id: str) -> CleanupJobRecord:
+    @staticmethod
+    def _require_identity(user_scope: str, cleanup_job_id: str) -> None:
         if not user_scope:
             raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "user_scope is required", "history/cleanup")
         if not cleanup_job_id:
             raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "cleanup_job_id is required", "history/cleanup")
+
+    async def _load(self, user_scope: str, cleanup_job_id: str) -> CleanupJobRecord:
+        self._require_identity(user_scope, cleanup_job_id)
         record = await self._store.load(user_scope, cleanup_job_id)
         if record is None:
             raise AgentServiceError(

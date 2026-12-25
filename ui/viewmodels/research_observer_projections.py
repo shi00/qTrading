@@ -701,13 +701,14 @@ class HistoryUsageView:
 
 @dataclass(frozen=True)
 class CleanupPreviewView:
-    """清理作业预览投影：冻结集合计数 + 原版本（确认时复用，不另造集合）。"""
+    """清理作业预览投影：冻结集合计数 + 原摘要/修订（确认时回传，不另造集合）。"""
 
     cleanup_job_id: str
     phase: str
     exact_count: int
     session_count: int
     asset_count: int
+    preview_digest: str
     expected_revision: int
     verified: bool
 
@@ -939,6 +940,7 @@ def _cleanup_preview_view(preview: CleanupJobPreview) -> CleanupPreviewView:
         exact_count=len(preview.exact_ids),
         session_count=len(preview.session_ids),
         asset_count=len(preview.asset_keys),
+        preview_digest=preview.preview_digest,
         expected_revision=preview.expected_revision,
         verified=preview.verified,
     )

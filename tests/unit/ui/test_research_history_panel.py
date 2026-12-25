@@ -129,6 +129,7 @@ def test_cleanup_unavailable_and_preview_are_explicit() -> None:
         session_count=1,
         asset_count=1,
         expected_revision=7,
+        preview_digest="b" * 64,
         verified=False,
     )
     with_preview = ResearchObserverState(

@@ -2296,6 +2296,8 @@ class ResearchObserverViewModel(ResearchObserverFacadeRouter, ObservableViewMode
                 preview.cleanup_job_id,
                 command_id=f"ui-cleanup-confirm:{preview.cleanup_job_id}:{preview.expected_revision}",
                 confirmed=True,
+                preview_digest=preview.preview_digest,
+                expected_revision=preview.expected_revision,
             )
         except asyncio.CancelledError:
             self._set_state(cleanup_pending=False)
