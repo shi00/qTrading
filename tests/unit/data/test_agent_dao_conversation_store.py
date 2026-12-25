@@ -179,7 +179,7 @@ class TestValidation:
 
 class TestSaveConversation:
     async def test_saves_in_its_own_transaction(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        connection = object()
+        connection = _SessionLockConn(None)
         store = _FakeStore()
         monkeypatch.setattr(adapter_module, "build_conversation_store", AsyncMock(return_value=store))
         conversation = _conversation()
@@ -193,7 +193,7 @@ class TestSaveConversation:
         monkeypatch.setattr(adapter_module, "build_conversation_store", AsyncMock(return_value=store))
 
         with pytest.raises(AgentServiceError) as excinfo:
-            await _dao(object()).save_conversation(_conversation(), scope=_SCOPE)
+            await _dao(_SessionLockConn(None)).save_conversation(_conversation(), scope=_SCOPE)
 
         assert excinfo.value.code is AgentErrorCode.PERSISTENCE_UNAVAILABLE
 
@@ -202,7 +202,7 @@ class TestSaveConversation:
         monkeypatch.setattr(adapter_module, "build_conversation_store", AsyncMock(return_value=store))
 
         with pytest.raises(asyncio.CancelledError) as excinfo:
-            await _dao(object()).save_conversation(_conversation(), scope=_SCOPE)
+            await _dao(_SessionLockConn(None)).save_conversation(_conversation(), scope=_SCOPE)
 
         assert excinfo.type is asyncio.CancelledError
         assert store.saved == []
@@ -214,6 +214,18 @@ def _session_conn(cleaned_at: Any = None) -> Any:
     connection = MagicMock()
     connection.execute = AsyncMock(return_value=MagicMock(scalar_one_or_none=MagicMock(return_value=cleaned_at)))
     return connection
+
+
+class _SessionLockConn:
+    """假连接：会话行锁查询返回固定会话身份（``None`` = 旧盘无会话行），并记录语句。"""
+
+    def __init__(self, session_id: str | None = None) -> None:
+        self.session_id = session_id
+        self.statements: list[str] = []
+
+    async def execute(self, statement: Any, params: Any = None) -> Any:
+        self.statements.append(str(statement))
+        return MagicMock(scalar_one_or_none=MagicMock(return_value=self.session_id))
 
 
 class TestLoadConversation:
@@ -390,7 +402,7 @@ class TestEntryLinks:
         )
         monkeypatch.setattr(adapter_module, "build_conversation_store", AsyncMock(return_value=store))
 
-        await _dao(object()).save_conversation(_conversation(), scope=_SCOPE, prompt_message_id="m-user")
+        await _dao(_SessionLockConn(None)).save_conversation(_conversation(), scope=_SCOPE, prompt_message_id="m-user")
 
         assert store.updated == [
             {
@@ -432,7 +444,7 @@ class TestForkConversation:
         store = _FakeStore(record=record, forked=forked, history=kept)
         monkeypatch.setattr(adapter_module, "build_conversation_store", AsyncMock(return_value=store))
 
-        result = await _dao(object()).fork_conversation(
+        result = await _dao(_SessionLockConn(None)).fork_conversation(
             "s1",
             scope=_SCOPE,
             new_conversation_id="s-branch",
@@ -463,7 +475,7 @@ class TestForkConversation:
         store = _FakeStore(record=record, forked=Conversation(conversation_id="s-branch"), history=kept)
         monkeypatch.setattr(adapter_module, "build_conversation_store", AsyncMock(return_value=store))
 
-        await _dao(object()).fork_conversation(
+        await _dao(_SessionLockConn(None)).fork_conversation(
             "s1",
             scope=_SCOPE,
             new_conversation_id="s-branch",
@@ -477,7 +489,7 @@ class TestForkConversation:
         store = _FakeStore(record=None)
         monkeypatch.setattr(adapter_module, "build_conversation_store", AsyncMock(return_value=store))
 
-        result = await _dao(object()).fork_conversation(
+        result = await _dao(_SessionLockConn(None)).fork_conversation(
             "s1", scope=_SCOPE, new_conversation_id="s-branch", cutoff_message_id="m1"
         )
 
@@ -488,7 +500,7 @@ class TestForkConversation:
         store = _FakeStore(record=_record(metadata={}))
         monkeypatch.setattr(adapter_module, "build_conversation_store", AsyncMock(return_value=store))
 
-        result = await _dao(object()).fork_conversation(
+        result = await _dao(_SessionLockConn(None)).fork_conversation(
             "s1", scope=_SCOPE, new_conversation_id="s-branch", cutoff_message_id="m1"
         )
 
@@ -500,7 +512,7 @@ class TestForkConversation:
         monkeypatch.setattr(adapter_module, "build_conversation_store", AsyncMock(return_value=store))
 
         with pytest.raises(AgentServiceError) as excinfo:
-            await _dao(object()).fork_conversation(
+            await _dao(_SessionLockConn(None)).fork_conversation(
                 "s1", scope=_SCOPE, new_conversation_id="s-branch", cutoff_message_id="m1"
             )
 
@@ -515,7 +527,7 @@ class TestForkConversation:
         monkeypatch.setattr(adapter_module, "build_conversation_store", AsyncMock(return_value=store))
 
         with pytest.raises(AgentServiceError) as excinfo:
-            await _dao(object()).fork_conversation("s1", scope=_SCOPE, new_conversation_id="s-branch")
+            await _dao(_SessionLockConn(None)).fork_conversation("s1", scope=_SCOPE, new_conversation_id="s-branch")
 
         assert excinfo.value.code is AgentErrorCode.INPUT_CONFLICT
         assert "concurrent write or delete" in excinfo.value.sanitized_message
@@ -728,3 +740,101 @@ class TestResidualCountsNativeConversation:
 
         assert residual == 0
         assert not any(adapter_module.CONVERSATION_RECORDS_TABLE in sql for sql, _params in conn.queries)
+
+
+class TestConversationWriteCleanupFence:
+    """D08-01 复核：清理 fence 提交后，原生会话写入不得再为已清会话产生新明文正文。
+
+    残留核验（``count_cleanup_residual_text``）是清理当时的快照，写入侧若不设门，
+    清理 VERIFIED 之后仍可写入新正文（R21：把「已清理」伪装成「无正文」）。
+    写入侧与读侧（``load_conversation`` 的 ``cleaned_at`` 前置判定）必须一致：
+    会话行存在即取行锁并核 fence，行不存在（旧盘）才放行。
+    """
+
+    @staticmethod
+    def _fence(monkeypatch: pytest.MonkeyPatch, *, fenced: set[str]) -> AsyncMock:
+        fence = AsyncMock(return_value=(frozenset(fenced), frozenset()))
+        monkeypatch.setattr(AgentDao, "_cleanup_fenced_identities", fence)
+        return fence
+
+    async def test_save_rejects_fenced_session_without_writing(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        store = _FakeStore()
+        monkeypatch.setattr(adapter_module, "build_conversation_store", AsyncMock(return_value=store))
+        self._fence(monkeypatch, fenced={"s1"})
+
+        with pytest.raises(AgentServiceError) as excinfo:
+            await _dao(_SessionLockConn("s1")).save_conversation(_conversation("s1"), scope=_SCOPE)
+
+        assert excinfo.value.code is AgentErrorCode.POLICY_DENIED
+        assert store.saved == []
+
+    async def test_save_locks_session_row_then_writes(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        store = _FakeStore()
+        monkeypatch.setattr(adapter_module, "build_conversation_store", AsyncMock(return_value=store))
+        self._fence(monkeypatch, fenced=set())
+        conn = _SessionLockConn("s1")
+        conversation = _conversation("s1")
+
+        await _dao(conn).save_conversation(conversation, scope=_SCOPE)
+
+        assert len(conn.statements) == 1
+        assert "agent_session" in conn.statements[0]
+        assert "FOR UPDATE" in conn.statements[0]
+        assert store.saved == [(conversation, _SCOPE)]
+
+    async def test_save_writes_when_session_row_missing(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """旧盘会话（无 ``agent_session`` 行）不当作已清理，与读侧判定一致。"""
+
+        store = _FakeStore()
+        monkeypatch.setattr(adapter_module, "build_conversation_store", AsyncMock(return_value=store))
+        fence = self._fence(monkeypatch, fenced={"s1"})
+        conn = _SessionLockConn(None)
+        conversation = _conversation("s1")
+
+        await _dao(conn).save_conversation(conversation, scope=_SCOPE)
+
+        assert len(conn.statements) == 1
+        assert store.saved == [(conversation, _SCOPE)]
+        assert fence.await_count == 0
+
+    async def test_save_propagates_cancelled_error_from_fence(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """R2：fence 读取被取消时原样传播，不转译成持久化失败。"""
+
+        store = _FakeStore()
+        monkeypatch.setattr(adapter_module, "build_conversation_store", AsyncMock(return_value=store))
+        monkeypatch.setattr(AgentDao, "_cleanup_fenced_identities", AsyncMock(side_effect=asyncio.CancelledError()))
+
+        with pytest.raises(asyncio.CancelledError) as excinfo:
+            await _dao(_SessionLockConn("s1")).save_conversation(_conversation("s1"), scope=_SCOPE)
+
+        assert excinfo.type is asyncio.CancelledError
+        assert store.saved == []
+
+    async def test_fork_rejects_fenced_target_session_without_writing(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        forked = Conversation(conversation_id="s-branch")
+        store = _FakeStore(record=_record(metadata={}), forked=forked)
+        monkeypatch.setattr(adapter_module, "build_conversation_store", AsyncMock(return_value=store))
+        self._fence(monkeypatch, fenced={"s-branch"})
+
+        with pytest.raises(AgentServiceError) as excinfo:
+            await _dao(_SessionLockConn("s-branch")).fork_conversation(
+                "s1", scope=_SCOPE, new_conversation_id="s-branch"
+            )
+
+        assert excinfo.value.code is AgentErrorCode.POLICY_DENIED
+        assert store.fork_calls == []
+
+    async def test_fork_locks_target_session_row_then_forks(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        forked = Conversation(conversation_id="s-branch")
+        store = _FakeStore(record=_record(metadata={}), forked=forked)
+        monkeypatch.setattr(adapter_module, "build_conversation_store", AsyncMock(return_value=store))
+        self._fence(monkeypatch, fenced=set())
+        conn = _SessionLockConn("s-branch")
+
+        result = await _dao(conn).fork_conversation("s1", scope=_SCOPE, new_conversation_id="s-branch")
+
+        assert result is forked
+        assert len(conn.statements) == 1
+        assert "agent_session" in conn.statements[0]
+        assert "FOR UPDATE" in conn.statements[0]
+        assert [call["new_conversation_id"] for call in store.fork_calls] == ["s-branch"]
