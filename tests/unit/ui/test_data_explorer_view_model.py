@@ -1315,6 +1315,132 @@ class TestTableGenerationGuard:
         assert vm.state.is_loading is False
 
 
+class _GatedSqlDB:
+    """可控完成顺序的假 DB: execute_sql 按 SQL 文本 gate 挂起, 用于模拟乱序返回。"""
+
+    def __init__(self) -> None:
+        self.gates: dict[str, asyncio.Event] = {}
+        self.results: dict[str, Any] = {}
+        self.closed = False
+
+    async def execute_sql(self, sql: str):
+        gate = self.gates.get(sql)
+        if gate is not None:
+            await gate.wait()
+        result = self.results.get(sql)
+        if isinstance(result, BaseException):
+            raise result
+        if result is None:
+            return {"success": True, "data": pd.DataFrame(), "error": None}
+        return result
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class TestSqlGenerationGuard:
+    """D09-07: SQL 控制台并发/乱序回执 — 仅最新代次可写回 state 与执行态."""
+
+    async def test_stale_slow_query_does_not_overwrite_newer_result(self, gated_tp):
+        """慢查询 A 晚于 B 返回: 不得覆盖 B 的结果 (返回值仍是 A 自己的结果)."""
+        db = _GatedSqlDB()
+        db.gates["SELECT slow"] = asyncio.Event()
+        db.results["SELECT slow"] = {"success": True, "data": pd.DataFrame({"slow": [1]}), "error": None}
+        db.results["SELECT fast"] = {"success": True, "data": pd.DataFrame({"fast": [1, 2]}), "error": None}
+        vm = DataExplorerViewModel(db_manager=db, thread_pool=gated_tp)
+
+        slow = asyncio.create_task(vm.execute_sql("SELECT slow"))
+        await asyncio.sleep(0)
+        fast_result = await vm.execute_sql("SELECT fast")
+        assert vm.state.sql_result_columns == ("fast",)
+
+        db.gates["SELECT slow"].set()
+        slow_result = await slow
+
+        assert fast_result["success"] is True
+        assert slow_result["success"] is True  # 返回值契约不变: 调用方仍拿到自己查询的结果
+        assert vm.state.sql_success is True
+        assert vm.state.sql_result_columns == ("fast",)
+        assert [row.values for row in vm.state.sql_result_rows] == [(1,), (2,)]
+
+    async def test_first_finisher_does_not_reset_executing_flag(self, gated_tp):
+        """先完成者不得提前复位 sql_is_executing: B 仍在途为 True, B 结束后为 False."""
+        db = _GatedSqlDB()
+        db.gates["SELECT a"] = asyncio.Event()
+        db.gates["SELECT b"] = asyncio.Event()
+        db.results["SELECT a"] = {"success": True, "data": pd.DataFrame({"a": [1]}), "error": None}
+        db.results["SELECT b"] = {"success": True, "data": pd.DataFrame({"b": [2]}), "error": None}
+        vm = DataExplorerViewModel(db_manager=db, thread_pool=gated_tp)
+
+        first = asyncio.create_task(vm.execute_sql("SELECT a"))
+        await asyncio.sleep(0)
+        second = asyncio.create_task(vm.execute_sql("SELECT b"))
+        await asyncio.sleep(0)
+        assert vm.state.sql_is_executing is True
+
+        db.gates["SELECT a"].set()  # 先发者先完成
+        await first
+        assert vm.state.sql_is_executing is True  # 后发查询仍在途, 不得提前复位
+
+        db.gates["SELECT b"].set()
+        await second
+        assert vm.state.sql_is_executing is False
+        assert vm.state.sql_result_columns == ("b",)
+
+    async def test_late_result_after_dispose_does_not_write_state(self, gated_tp):
+        """dispose 后迟到的回执不得写 state (返回值契约不变)."""
+        db = _GatedSqlDB()
+        db.gates["SELECT late"] = asyncio.Event()
+        db.results["SELECT late"] = {"success": True, "data": pd.DataFrame({"late": [1]}), "error": None}
+        vm = DataExplorerViewModel(db_manager=db, thread_pool=gated_tp)
+
+        task = asyncio.create_task(vm.execute_sql("SELECT late"))
+        await asyncio.sleep(0)
+        vm.dispose()
+        db.gates["SELECT late"].set()
+        result = await task
+
+        assert result["success"] is True
+        assert vm.state.sql_success is False
+        assert vm.state.sql_result_columns == ()
+        assert vm.state.sql_result_rows == ()
+        assert vm.state.sql_is_executing is False
+
+    async def test_stale_error_result_does_not_clobber_newer_success(self, gated_tp):
+        """旧代次的失败回执不得把新查询的成功态改成错误态."""
+        db = _GatedSqlDB()
+        db.gates["SELECT boom"] = asyncio.Event()
+        db.results["SELECT boom"] = RuntimeError("stale boom")
+        db.results["SELECT ok"] = {"success": True, "data": pd.DataFrame({"ok": [1]}), "error": None}
+        vm = DataExplorerViewModel(db_manager=db, thread_pool=gated_tp)
+
+        stale = asyncio.create_task(vm.execute_sql("SELECT boom"))
+        await asyncio.sleep(0)
+        await vm.execute_sql("SELECT ok")
+        db.gates["SELECT boom"].set()
+        stale_result = await stale
+
+        assert stale_result["success"] is False
+        assert stale_result["error"] is not None
+        assert vm.state.sql_success is True
+        assert vm.state.sql_error is None
+        assert vm.state.sql_result_columns == ("ok",)
+        assert vm.state.sql_is_executing is False
+
+    async def test_single_query_contract_unchanged(self, vm, mock_db):
+        """单次查询契约不回归: 返回 {success,data,error} 原样透传且执行态复位."""
+        expected = {"success": True, "data": pd.DataFrame({"a": [1]}), "error": None}
+        mock_db.execute_sql.return_value = expected
+
+        result = await vm.execute_sql("SELECT 1")
+
+        assert set(result) == {"success", "data", "error"}
+        assert result is expected
+        assert vm.state.sql_is_executing is False
+        assert vm.state.sql_success is True
+        assert vm.state.sql_result_columns == ("a",)
+
+
 class TestWriteCsv:
     async def test_write_csv_neutralizes_text_and_uses_io_pool(self, vm, mock_tp, tmp_path):
         """write_csv: 公式前缀文本加 '，数值保持数值字面量，落盘走 IO 线程池 (R16)."""
