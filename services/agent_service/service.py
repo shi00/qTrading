@@ -183,7 +183,6 @@ from services.agent_service.skills import (
     SkillPackageImportRequest,
 )
 from services.agent_service.sources import BusinessSourceService
-from pydantic_ai.exceptions import UserError
 from pydantic_ai_harness.ask_user import (
     AskUserAnswer,
     AskUserRequest,
@@ -2000,7 +1999,7 @@ class AgentService:
         )
 
     async def _deliver_native_answer(self, fact: AnswerCommandFact, user_scope: str) -> AnswerDeliveryOutcome:
-        """原生等待决定的答复投递：消费 → 核定 delivered → 唤醒 external event。
+        """原生等待决定的答复投递：消费 → 唤醒 external event → 成功后才核定 delivered。
 
         这类决定没有原生消息队列目的地（``workflow_id`` 只用于审计归属），等待者
         是本进程内的 ``wait_for_external_event``；故不注入发送器也能交付。
@@ -2009,10 +2008,19 @@ class AgentService:
         - ``consume_answer`` 失败即止（不改 delivered），保证「已投递」不先于
           「已消费」；
         - 唤醒经 :func:`~services.agent_service.answer_events.resolve_native_answer_event`
-          按令牌分流（持久令牌 → DBOS 答复，旧令牌 → 进程内）；无等待者表示等待者
-          已超时/已重放/workflow 已终态，答复已消费并核定交付，容忍该结果，不把业务上
-          已生效的答复改写为失败。
+          按令牌分流（持久令牌 → DBOS 答复，旧令牌 → 进程内，``raise_on_transient=True``
+          要求瞬态失败可见）；该函数返回 ``False`` 表示没有可投递通道（令牌非法/
+          workflow 不存在），此时答复已消费，照常核定交付，不把业务上已生效的答复
+          改写为失败；
+        - 引擎瞬态失败（``DBOSException``）不核定交付：保持 ``NOT_DELIVERED`` +
+          ``reason`` 允许重试（同一事件 topic 带幂等键，重试不产生第二条答复），
+          不把「未唤醒」伪装成「已唤醒」（R21）；
+        - ``CancelledError`` 原样传播（R2），单飞标记在 ``finally`` 释放；
+        - 同一命令在途时不并发重发（``_answer_delivery_inflight`` 单飞）。
         """
+
+        # 惰性导入：避免 service 导入期拉起 DBOS 运行时（与 answer_events 同口径）。
+        from dbos import error as dbos_error
 
         identity = f"{user_scope}/{fact.command_record_id}"
         token = fact.resume_token
@@ -2032,18 +2040,46 @@ class AgentService:
             event_payload = self._leaf_answer_event_payload(fact, payload, identity)
         else:
             event_payload = {**payload, "decision_id": fact.decision_id}
-        consumed = await self._dao.consume_answer(
-            ConsumeAnswerRequest(user_scope=user_scope, command_record_id=fact.command_record_id)
-        )
-        delivered = await self._dao.mark_answer_delivered(
-            MarkAnswerDeliveredRequest(user_scope=user_scope, command_record_id=fact.command_record_id)
-        )
+        command_record_id = fact.command_record_id
+        if command_record_id in self._answer_delivery_inflight:
+            return AnswerDeliveryOutcome(
+                command_record_id=fact.command_record_id,
+                decision_id=fact.decision_id,
+                delivery_state=DeliveryState.NOT_DELIVERED,
+                consumption_state=fact.consumption_state,
+                reason="delivery_in_flight",
+                verified_at=None,
+            )
+        self._answer_delivery_inflight.add(command_record_id)
         try:
-            woken = await resolve_native_answer_event(token, event_payload)
-        except UserError:
-            # 令牌非法/载荷不可序列化：答复已消费并核定交付，不伪造「唤醒成功」。
-            logger.warning("[AgentService] native answer event cannot be resolved: %s", fact.decision_id)
-            woken = False
+            consumed = await self._dao.consume_answer(
+                ConsumeAnswerRequest(user_scope=user_scope, command_record_id=command_record_id)
+            )
+            try:
+                woken = await resolve_native_answer_event(token, event_payload, raise_on_transient=True)
+            except asyncio.CancelledError:
+                raise
+            except dbos_error.DBOSException as exc:
+                # 通道状态未知：不核定交付，保持可重试（不得据此宣称已唤醒）。
+                # 只记异常类型，不记消息，避免 DSN/凭据入日志（R9）。
+                logger.warning(
+                    "[AgentService] native answer event delivery failed: %s (%s)",
+                    fact.decision_id,
+                    type(exc).__name__,
+                )
+                return AnswerDeliveryOutcome(
+                    command_record_id=fact.command_record_id,
+                    decision_id=fact.decision_id,
+                    delivery_state=DeliveryState.NOT_DELIVERED,
+                    consumption_state=consumed.consumption_state,
+                    reason=f"event_failed:{classify_error(exc, context='general').get('code', type(exc).__name__)}",
+                    verified_at=None,
+                )
+            delivered = await self._dao.mark_answer_delivered(
+                MarkAnswerDeliveredRequest(user_scope=user_scope, command_record_id=command_record_id)
+            )
+        finally:
+            self._answer_delivery_inflight.discard(command_record_id)
         if not woken:
             # 等待者已超时/已重放/workflow 已终态：答复已消费并核定交付，不伪造「唤醒成功」。
             logger.warning("[AgentService] native answer event is no longer waiting: %s", fact.decision_id)
