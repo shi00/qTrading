@@ -729,16 +729,19 @@ class DataSourceViewModel(ObservableViewModelMixin[DataSourceState]):
         return ConfigHandler.get_init_history_years()
 
     async def save_tushare_token(self, token: str) -> SaveOutcome:
-        """异步保存 Tushare token 到配置并更新客户端 (R16: IO offload via ThreadPoolManager).
+        """异步保存 Tushare token 到配置；仅持久化成功时更新客户端 (R16: IO offload).
 
         Phase 3.1: 从 View 下沉 (原 View 用 ThreadPoolManager.run_async 包 sync VM 方法).
 
-        D8-2/D8-3 语义透传 (与 TushareConfigPanelViewModel.verify_token 对齐):
-        - OVERRIDDEN_BY_ENV: TS_TOKEN 环境变量存在, 持久化不生效 (重启后回退),
-          会话内仍经 set_token_async 生效; View 须以 warning 提示而非「保存成功」。
-        - FAILED_NO_SECURE_STORE: 本机无 keyring/加密环境, token 未持久化,
-          中止会话内更新 (与 verify_token 一致: 未安全持久化的 token 继续更新无意义)。
-        View 按 SaveOutcome 区分反馈, 不得将后两者渲染为「保存成功」。
+        D8-2/D8-3/D09-10 fail-closed 语义 (与 TushareConfigPanelViewModel.verify_token 对齐):
+        仅 ``SaveOutcome.SAVED`` 允许进入会话内激活链（set_token_async + probe）；
+        其余结果（含未来新增失败态）直接透传给 View 作差异化提示，不改写内存单例。
+        - OVERRIDDEN_BY_ENV: TS_TOKEN 环境变量存在, 持久化与本次输入均不生效（SaveOutcome
+          契约与 ``secrets_save_overridden`` 文案一致）；改写共享 client 会让其凭据与
+          ``ConfigHandler.get_token()``（env 优先）长期分歧，且把「不生效」伪装成生效（R21）。
+        - FAILED / FAILED_NO_SECURE_STORE: token 未持久化, 继续替换共享 client 并触发
+          外网 probe 无意义（与 verify_token 一致）。
+        View 按 SaveOutcome 区分反馈, 不得将任何一种非 SAVED 结果渲染为「保存成功」。
         """
         token = token.strip()
         if not token:
@@ -748,7 +751,7 @@ class DataSourceViewModel(ObservableViewModelMixin[DataSourceState]):
             ThreadPoolManager().run_async(TaskType.IO, ConfigHandler.save_token, token),
             timeout=15,
         )
-        if outcome is SaveOutcome.FAILED_NO_SECURE_STORE:
+        if outcome is not SaveOutcome.SAVED:
             return outcome
         # TushareClient 在事件循环线程构造并 await set_token_async：同步包装器 set_token
         # 依赖已捕获的 _loop，若在工作线程构造（_loop=None）会抛 RuntimeError。
