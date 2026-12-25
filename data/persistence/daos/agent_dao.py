@@ -5183,6 +5183,9 @@ class AgentDao(BaseDao):
         权威代次；决定已过期、执行终止、轮已被替代/停轮、错 operation、旧代次
         一律拒绝（零新派发）。胜者在同一条 CAS 更新中落 ``dispatch_operation_id``；
         重放只读原事实，不按当前状态重判，但换 operation 的重放按竞争失败拒绝。
+
+        D08-15：重放事实带 ``replayed=True``——胜者可能属另一实例，调用门据此
+        拒绝新派发（回明未知），绝不把「他人已认领」当成二次外发许可。
         """
 
         return await self._cas_grant_state(
@@ -5953,6 +5956,11 @@ class AgentDao(BaseDao):
             # 重放先于新鲜核验：目标态已达且 revision=expected+1 → 原事实，不按
             # 当前状态（可能已过期/换轮）重判（§9.13 W 崩溃恢复）。历史行
             # dispatch_operation_id 为空时无从区分胜者，按原事实重放（零新派发）。
+            # D08-15：该事实必须标记 replayed —— 胜者可能是另一实例/另一 operation
+            # （两实例并发认领同一决定时后到者只能走到这里），不得被调用门当作
+            # 新派发授权，否则会二次外发 MCP。此分支**有意不重跑** P1-10 核验
+            # （期限/人答消费/摘要/停用门）：它只回归持久状态、不授予任何派发权，
+            # 重跑会让历史行（无摘要列值）与崩溃恢复重放失去幂等回归语义。
             if (
                 decision_row.grant_state == target_state.value
                 and decision_row.grant_revision == request.expected_grant_revision + 1
@@ -5969,6 +5977,7 @@ class AgentDao(BaseDao):
                     grant_id=decision_row.grant_id,
                     grant_revision=decision_row.grant_revision,
                     grant_state=target_state,
+                    replayed=True,
                 )
             if bind_operation:
                 # P1-10：派发认领前三项人答/有效期/摘要核定（全部在同事务、决定行

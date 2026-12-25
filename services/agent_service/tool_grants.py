@@ -75,6 +75,10 @@ class DaoToolGrantPort(ToolGrantPort):
         P1-10：只有**本次答复已消费且为批准**的许可（``GRANTED``）可认领；
         ``PENDING``（未答/待消费）同样是零派发。三项授权摘要与连接身份稳定键
         交由 DAO 在决定行锁内与持久化值比对，并在同一事务内锁定停用门。
+
+        D08-15：只有**本次 CAS 胜者**的 ``CLAIMED`` 事实才是派发授权。DAO 重放
+        快路径（目标态已达且版本=期望+1，胜者属他人）返回 ``replayed`` 事实，
+        一律 ``UNKNOWN``：不得据此二次外发，调用门按持久事实回明未知。
         """
 
         if (
@@ -125,6 +129,12 @@ class DaoToolGrantPort(ToolGrantPort):
             if exc.code in _REVOKING_CODES:
                 return ToolDispatchVerdict.REVOKED
             raise
-        if fact.grant_state is ToolGrantState.CLAIMED:
-            return ToolDispatchVerdict.CLAIMED
-        return ToolDispatchVerdict.REVOKED
+        if fact.grant_state is not ToolGrantState.CLAIMED:
+            return ToolDispatchVerdict.REVOKED
+        if fact.replayed:
+            # D08-15：目标态已达且版本=期望+1 的重放事实说明**他人**（另一实例或
+            # 同一 operation 的前一次尝试）已认领该许可；重放只回归持久状态，
+            # 不构成新派发授权，二次外发会重复不可撤销的外部副作用。回明未知
+            # 而非撤销（撤销语义会误导为「许可被撤回」），调用门据此零外发。
+            return ToolDispatchVerdict.UNKNOWN
+        return ToolDispatchVerdict.CLAIMED
