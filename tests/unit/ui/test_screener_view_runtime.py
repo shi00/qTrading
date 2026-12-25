@@ -18,10 +18,12 @@ test_screener_view_spike.py 验证 spike 可行性, 本文件补充运行时测�
 
 import asyncio
 import datetime
+import gc
 import inspect
+import logging
 from dataclasses import replace
 from types import MappingProxyType
-from typing import Any
+from typing import Any, cast
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import flet as ft
@@ -2329,6 +2331,139 @@ class TestUpdateParamAndSliderChange:
         assert len(tasks) == 2, "每次松手调度一个新 task"
         tasks[0].cancel.assert_called_once_with()
         tasks[1].cancel.assert_not_called()
+
+
+# ============================================================================
+# D09-09: 防抖任务生命周期 (卸载取消 / 异常回收)
+# ============================================================================
+
+
+class _RefHolder:
+    """最小 ref 容器 (与 ft.use_ref 返回的 MutableRef 同形: 仅暴露 current)."""
+
+    def __init__(self) -> None:
+        self.current: Any = None
+
+
+def _first_slider(env: dict) -> ft.Slider:
+    """返回参数面板内第一个 ft.Slider."""
+    slider_inputs = _get_slider_inputs(env)
+    assert slider_inputs, "应存在 SliderInput"
+    sliders = [c for c in _walk_all_controls(slider_inputs[0]) if isinstance(c, ft.Slider)]
+    assert sliders, "SliderInput 内部应有 ft.Slider"
+    return sliders[0]
+
+
+def _collect_loop_errors(coro_factory: Any) -> list[dict]:
+    """在独立事件循环中执行 coro_factory()，收集未被消费的异常/回调错误记录."""
+    records: list[dict] = []
+
+    async def _scenario() -> None:
+        loop = asyncio.get_running_loop()
+        previous = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _loop, ctx: records.append(ctx))
+        try:
+            await coro_factory()
+            gc.collect()
+            await asyncio.sleep(0)
+        finally:
+            loop.set_exception_handler(previous)
+
+    asyncio.run(_scenario())
+    return records
+
+
+class TestDescDebounceLifecycle:
+    """D09-09: 策略描述防抖任务的卸载取消与异常回收.
+
+    _schedule_desc_update 在 150ms 防抖窗口内被卸载时不得回调已销毁 VM；
+    任务异常必须被 done callback 消费（不产生 "Task exception was never retrieved"），
+    且 CancelledError 不计为错误、不得在回调中抛出（R2）。
+    """
+
+    def test_unmount_cancels_pending_desc_debounce(self, screener_view_with_params_env) -> None:
+        """卸载后在途防抖任务被取消: 已销毁 VM 不再收到 update_strategy_desc."""
+        env = screener_view_with_params_env
+        fake_vm = env["fake_vm"]
+        slider = _first_slider(env)
+
+        async def _scenario() -> None:
+            _invoke(slider.on_change_end, _make_event(60))
+            run_unmount_effects(env["component"])
+            await asyncio.sleep(0.25)  # 远超 150ms 防抖窗口
+
+        records = _collect_loop_errors(_scenario)
+
+        assert not any("update_strategy_desc" in c for c in fake_vm.method_calls), (
+            f"卸载后不得再回调 VM: {fake_vm.method_calls}"
+        )
+        assert not records, f"卸载取消不应在事件循环留下异常记录: {records}"
+
+    def test_clear_desc_timer_ignores_cancelled_task(self, caplog) -> None:
+        """已取消的任务: done callback 清空 ref, 不记录错误日志也不抛 CancelledError."""
+        from ui.views import screener_view as mod
+
+        holder = _RefHolder()
+
+        async def _scenario() -> None:
+            async def _work() -> None:
+                await asyncio.sleep(10)
+
+            task = asyncio.create_task(_work())
+            holder.current = task
+            task.add_done_callback(lambda t: mod._clear_desc_timer(cast(Any, holder), t))
+            task.cancel()
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+
+        with caplog.at_level(logging.WARNING):
+            records = _collect_loop_errors(_scenario)
+
+        assert holder.current is None, "完成回调应清空 ref"
+        assert not records, f"CancelledError 不得在回调中抛出: {records}"
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING], "取消不得记为错误"
+
+    def test_desc_debounce_exception_consumed(self, screener_view_with_params_env, monkeypatch, caplog) -> None:
+        """防抖回调抛错: 异常被消费（无 "never retrieved"）且经 DataSanitizer 脱敏记录."""
+        env = screener_view_with_params_env
+        fake_vm = env["fake_vm"]
+        slider = _first_slider(env)
+
+        def _boom(key: str | None, params: dict | None = None) -> None:
+            raise RuntimeError("desc boom")
+
+        monkeypatch.setattr(fake_vm, "update_strategy_desc", _boom)
+
+        async def _scenario() -> None:
+            _invoke(slider.on_change_end, _make_event(60))
+            await asyncio.sleep(0.25)  # 防抖到期 → VM 抛错 → done callback 消费
+            await asyncio.sleep(0)
+
+        with caplog.at_level(logging.WARNING):
+            records = _collect_loop_errors(_scenario)
+
+        assert not [r for r in records if "never retrieved" in str(r.get("message", ""))], (
+            f"任务异常必须被消费: {records}"
+        )
+        warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+        assert any("sanitized[" in m for m in warnings), f"异常须经 DataSanitizer 脱敏记录 (R9): {warnings}"
+
+    def test_desc_debounce_updates_once_across_rerender(self, screener_view_with_params_env) -> None:
+        """正常路径不回归: 重渲染不取消在途任务, 防抖到期只更新一次描述."""
+        env = screener_view_with_params_env
+        fake_vm = env["fake_vm"]
+        slider = _first_slider(env)
+
+        async def _scenario() -> None:
+            _invoke(slider.on_change_end, _make_event(60))
+            _rerender(env)  # 每次渲染都会重写 hook.cleanup, 但 deps=[] 不得触发重跑清理
+            await asyncio.sleep(0.25)
+
+        asyncio.run(_scenario())
+
+        assert fake_vm.method_calls.count("update_strategy_desc:value") == 1, (
+            f"防抖到期应只更新一次描述: {fake_vm.method_calls}"
+        )
 
 
 # ============================================================================
