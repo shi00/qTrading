@@ -106,8 +106,6 @@ decorator==5.3.1
     # via akshare
 diskcache==5.6.3
     # via llama-cpp-python
-distro==1.9.0
-    # via openai
 dnspython==2.9.2
     # via email-validator
 docstring-parser==0.18.0
@@ -154,7 +152,7 @@ frozenlist==1.8.0
     #   aiosignal
 fsspec==2026.9.0
     # via huggingface-hub
-genai-prices==0.3.0
+genai-prices==0.4.1
     # via
     #   pydantic-ai-harness
     #   pydantic-ai-slim
@@ -186,7 +184,6 @@ httpx==0.28.1
     #   astockscreener (pyproject.toml)
     #   flet
     #   litellm
-    #   openai
 httpx2==2.16.2
     # via
     #   astockscreener (pyproject.toml)
@@ -194,6 +191,7 @@ httpx2==2.16.2
     #   genai-prices
     #   huggingface-hub
     #   mcp
+    #   openai
     #   pydantic-ai-harness
     #   pydantic-ai-slim
 httpx2-jsfetch==1.0 ; sys_platform == 'emscripten'
@@ -210,6 +208,7 @@ idna==3.20
     #   email-validator
     #   httpx
     #   httpx2
+    #   pydantic-ai-slim
     #   requests
     #   yarl
 importlib-metadata==8.9.0
@@ -304,7 +303,7 @@ oauthlib==4.0.1
     # via
     #   astockscreener (pyproject.toml)
     #   flet
-openai==2.54.0
+openai==3.76.1
     # via
     #   astockscreener (pyproject.toml)
     #   litellm
@@ -383,15 +382,15 @@ pydantic==2.14.3
     #   pydantic-ai-slim
     #   pydantic-graph
     #   pydantic-settings
-pydantic-ai-harness==0.81.0
+pydantic-ai-harness==1.0.0
     # via astockscreener (pyproject.toml)
-pydantic-ai-slim==2.81.0
+pydantic-ai-slim==2.84.0
     # via
     #   astockscreener (pyproject.toml)
     #   pydantic-ai-harness
 pydantic-core==2.50.4
     # via pydantic
-pydantic-graph==2.81.0
+pydantic-graph==2.84.0
     # via pydantic-ai-slim
 pydantic-settings==2.16.2
     # via
@@ -512,7 +511,6 @@ tqdm==4.70.1
     # via
     #   akshare
     #   huggingface-hub
-    #   openai
     #   tushare
 truststore==0.10.5 ; sys_platform != 'emscripten'
     # via
