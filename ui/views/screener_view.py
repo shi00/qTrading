@@ -1731,9 +1731,24 @@ def _schedule_desc_update(timer_ref: ft.Ref, vm: ScreenerViewModel, strat: str) 
 
 
 def _clear_desc_timer(timer_ref: ft.Ref, task: asyncio.Task) -> None:
-    """清理已完成的防抖任务引用."""
+    """清理已完成的防抖任务引用, 并消费任务异常 (D09-09: 避免未回收异常告警)."""
     if timer_ref.current is task:
         timer_ref.current = None
+    # 取消是重调度/卸载的预期路径, 不计为错误; 先判 cancelled() 再取 exception()
+    # (对已取消任务调用 exception() 会抛 CancelledError, 见 R2).
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logger.warning("[ScreenerView] Strategy desc debounce failed: %s", DataSanitizer.sanitize_error(exc))
+
+
+def _cancel_desc_timer(timer_ref: ft.Ref) -> None:
+    """D09-09: 卸载清理 — 取消在途防抖任务, 避免回调已销毁的 VM."""
+    task = timer_ref.current
+    timer_ref.current = None
+    if task is not None and not task.done():
+        task.cancel()
 
 
 def _resolve_table_data(
@@ -2750,6 +2765,10 @@ def ScreenerView(
     # 防重复提交（保存/载入/删除共用）：同一时刻只允许一个方案操作在途。
     preset_inflight_ref = ft.use_ref(lambda: False)
     desc_timer_ref = ft.use_ref(lambda: None)
+    # D09-09: 卸载时取消在途描述防抖任务 — 拖动滑块后 150ms 内离场时不得回调已销毁 VM。
+    # cleanup 每次渲染都会被重写为最新闭包, 但闭包只捕获稳定的 ref 对象; dependencies=[]
+    # 使 setup 仅在挂载执行、重渲染不重跑, 故不会在每次渲染误取消在途任务。
+    ft.use_effect(lambda: None, dependencies=[], cleanup=lambda: _cancel_desc_timer(desc_timer_ref))
     table_memo_ref = ft.use_ref(lambda: typing.cast(tuple | None, None))
     app_services = get_app_services()
     file_picker = app_services.file_picker if app_services is not None else None
