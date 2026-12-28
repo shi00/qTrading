@@ -77,7 +77,7 @@ def MetricTile(label: str, value: str, on_select=None) -> ft.Container:
 条件触发：
 
 - 使用不熟悉的 Flet API：[mcp-usage.md](./mcp-usage.md)
-- 组件需按实时尺寸自适应：[v1-api-constraints.md](./v1-api-constraints.md) 的响应式契约（`page.on_resize` 默认不订阅，控件级尺寸例外，见该节）
+- 组件需按实时尺寸自适应：[v1-api-constraints.md](./v1-api-constraints.md) 的响应式契约（控件级尺寸用 `ft.use_page_size(selector)`，禁止手写 `page.on_resize` 链式挂载，见该节）
 
 ### 修改布局或响应式
 

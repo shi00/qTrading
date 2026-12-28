@@ -9,7 +9,7 @@
 - View 通过 ``use_viewmodel(vm=system_vm)`` hook 订阅 ``vm.state`` 变化触发重渲染（外部 VM 模式）
 - i18n 通过 ``ft.use_state(get_observable_state)`` 自动重渲染
 - probe 三态（idle/running/result）由 VM state.probe_result 驱动渲染 (L771 合规, 无 dual-track)
-- 响应式断点用 ``use_state`` + ``page.on_resize``（use_effect 挂载，链式保留 prev）
+- 响应式断点用 ``ft.use_page_size``（渲染期读 page 宽度，宽度变化才重渲染；无 on_resize 链式挂载）
 - 移除命令式生命周期回调、手动 update、手动 locale 刷新等命令式模式
 - 实例方法 → 模块级纯函数；stale_hint_text 移除（原 _stale_apis 从未赋值，死代码，YAGNI）
 """
@@ -243,7 +243,7 @@ def TierApiPanel(system_vm: SystemViewModel) -> ft.Column:
     - View 通过 ``use_viewmodel(vm=system_vm)`` hook 订阅 ``vm.state`` 变化触发重渲染（外部 VM 模式）
     - i18n 通过 ``ft.use_state(get_observable_state)`` 自动重渲染
     - probe 三态（idle/running/result）由 VM state.probe_result 驱动渲染 (L771 合规, 无 dual-track)
-    - 响应式断点用 ``use_state`` + ``page.on_resize``（use_effect 挂载，链式保留 prev）
+    - 响应式断点用 ``ft.use_page_size``（渲染期读 page 宽度，宽度变化才重渲染；无 on_resize 挂载）
     - 无 page ref / 生命周期回调 / 手动刷新
 
     Args:
@@ -263,10 +263,8 @@ def TierApiPanel(system_vm: SystemViewModel) -> ft.Column:
     selected_tier, set_selected_tier = ft.use_state(current_tier)
     # probe 进度（progress_callback 驱动，running 态动态文本）
     progress, set_progress = ft.use_state(typing.cast(tuple[int, int], (0, 0)))
-    # 响应式宽度（page.on_resize 驱动）
-    width, set_width = ft.use_state(0.0)
-    # prev on_resize 引用（链式保留，cleanup 恢复）
-    _prev_resize_ref = ft.use_ref(lambda: None)
+    # 响应式宽度（ft.use_page_size 驱动：宽度变化才重渲染；初值取 page 实时宽度）
+    width = ft.use_page_size(lambda size: float(size.width or 0))
 
     probe_in_progress = state.probe_in_progress
 
@@ -277,37 +275,7 @@ def TierApiPanel(system_vm: SystemViewModel) -> ft.Column:
 
     ft.use_effect(_sync_selected, dependencies=[probe_in_progress])
 
-    # --- 响应式 on_resize 挂载（保存 prev 并链式调用，cleanup 恢复）---
-    def _setup_resize() -> None:
-        try:
-            page = ft.context.page
-        except RuntimeError:
-            return
-        if page is None:
-            return
-        _prev_resize_ref.current = typing.cast(typing.Any, page.on_resize)
-
-        def _on_resize(e) -> None:
-            if _prev_resize_ref.current:
-                _prev_resize_ref.current(e)
-            try:
-                w = getattr(e, "width", 0.0)
-                if w:
-                    set_width(float(w))
-            except Exception:
-                logger.debug("[TierApiPanel] on_resize width parse skipped", exc_info=True)
-
-        page.on_resize = _on_resize
-
-    def _cleanup_resize() -> None:
-        try:
-            page = ft.context.page
-            if page is not None:
-                page.on_resize = _prev_resize_ref.current
-        except RuntimeError:
-            pass
-
-    ft.use_effect(_setup_resize, dependencies=[], cleanup=_cleanup_resize)
+    # --- 响应式宽度：由 ft.use_page_size 在渲染期读取（无 on_resize 挂载/清理）---
 
     # --- 从 state 读取业务数据 (L771 合规, 无 dual-track property 拉取) ---
     probe_status = vm.get_capability_cache()

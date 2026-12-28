@@ -30,7 +30,7 @@ import flet as ft
 import pytest
 
 from data.constants import TUSHARE_POINT_TIERS
-from tests.unit.ui.component_renderer import make_component, render_once, run_mount_effects
+from tests.unit.ui.component_renderer import make_component, render_once, run_mount_effects, run_render_effects
 from ui.views.settings_tabs import tier_api_panel as panel_module
 from ui.views.settings_tabs.tier_api_panel import (
     _build_api_description,
@@ -452,16 +452,16 @@ class TestTierApiPanelContract:
         assert "ft.context.page" in content
         assert "RuntimeError" in content
 
-    def test_no_use_ref_caching_imperative_instances(self) -> None:
-        """验证 use_ref 仅用于链式保留 prev on_resize（非缓存命令式实例）。
+    def test_uses_page_size_hook_not_on_resize(self) -> None:
+        """验证响应式宽度经 ft.use_page_size，而非手写 page.on_resize 链式挂载。
 
-        本组件使用 _prev_resize_ref 保存前一个 on_resize handler 以支持链式调用，
-        这是响应式 hook 合理用法，不属于"缓存命令式实例"。
+        Flet 1.2 起 use_page_size 支持多组件并存订阅（内部 _add_resize_listener），
+        不再需要保存/恢复前一个 on_resize handler。
         """
         content = self._read_panel_content()
-        # use_ref 允许出现，但仅用于 _prev_resize_ref（链式 on_resize）
-        assert "use_ref" in content
-        assert "_prev_resize_ref" in content
+        assert "ft.use_page_size(" in content
+        assert "page.on_resize =" not in content
+        assert "_prev_resize_ref" not in content
 
     def test_pure_helper_functions_exported(self) -> None:
         """验证模块级纯函数保留导出。"""
@@ -643,12 +643,10 @@ class TestTierApiPanelComponentBody:
     """TierApiPanel 组件体渲染测试: 验证控件树结构 + VM 交互 + 事件 handler。"""
 
     def _make_page(self):
-        """创建带 on_resize 的 FakePage。"""
+        """创建可注入尺寸的 FakePage（use_page_size 读 width/height）。"""
         from tests.unit.ui.component_renderer import FakePage
 
-        page = FakePage()
-        page.on_resize = None  # type: ignore[method-assign]
-        return page
+        return FakePage()
 
     def test_mount_returns_column(self, mock_i18n_state, mock_app_colors_state):
         """挂载 TierApiPanel 返回 ft.Column。"""
@@ -842,26 +840,35 @@ class TestTierApiPanelComponentBody:
         # 进度文本由 _compute_progress_text 生成, probe_in_progress 时调用 I18n.get
         assert isinstance(result, ft.Column)
 
-    def test_on_resize_updates_width(self, mock_i18n_state, mock_app_colors_state):
-        """_setup_resize 挂载 on_resize handler, 触发后更新 width state。"""
+    def test_page_size_hook_drives_list_height(self, mock_i18n_state, mock_app_colors_state):
+        """use_page_size 驱动响应式断点：宽度变化后 ListView 高度按断点重算。
+
+        初始 1000（md 断点）→ 280；resize 到 1300（lg 断点）→ 300。
+        """
         from ui.views.settings_tabs.tier_api_panel import TierApiPanel
 
         vm = _FakeSystemVM()
         client = _make_mock_client()
         page = self._make_page()
+        page.width = 1000.0
+        page.height = 800.0
         with contextlib.ExitStack() as stack:
             for p in _make_tier_panel_patches(client):
                 stack.enter_context(p)
             component = make_component(TierApiPanel, system_vm=vm)
             run_mount_effects(component, page=page)
-            render_once(component)
+            first = render_once(component)
+            first_heights = [c.height for c in _collect_controls(first) if isinstance(c, ft.ListView)]
 
-        # _setup_resize 应已将 page.on_resize 替换为 _on_resize
-        assert callable(page.on_resize), "挂载后 page.on_resize 应被设置"
-        # 触发 resize 事件
-        e = MagicMock()
-        e.width = 1000
-        page.on_resize(e)  # 不应抛异常
+            page.emit_resize(1300.0, 900.0)
+            run_render_effects(component)
+            second = render_once(component)
+            second_heights = [c.height for c in _collect_controls(second) if isinstance(c, ft.ListView)]
+
+        assert first_heights == [280], "md 断点（800~1199）列表高度应为 280"
+        assert second_heights == [300], "lg 断点（≥1200）列表高度应为 300"
+        # 尺寸订阅经 use_page_size 的 listener 完成，不再占用 page.on_resize 单槽
+        assert len(page._resize_listeners) == 1
 
 
 # ============================================================================

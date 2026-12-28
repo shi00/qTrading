@@ -871,9 +871,10 @@ def AgentDrawersHost(
     secondary_drawer_ref: Any = ft.use_ref(None)
     active_drawer_ref.current = active_drawer
     secondary_drawer_ref.current = secondary_drawer
-    # 视口宽度（page.on_resize 驱动；初值从 page.width 读取，<1600 只允许单抽屉）。
-    viewport_width, set_viewport_width = ft.use_state(0.0)
-    resize_prev_holder: Any = ft.use_ref(None)
+    # 视口尺寸（ft.use_page_size 驱动：尺寸变化即重渲染，初值取 page 实时宽高；
+    # <1600 只允许单抽屉）。该 hook 支持多组件并存，无需链式保留 page.on_resize。
+    viewport_size = ft.use_page_size()
+    viewport_width = float(getattr(viewport_size, "width", 0) or 0)
     # D09-11: 接线事实在渲染顶层解析一次，供三处 VM 接线复用（重渲染不再重复推导）。
     wiring_user_scope = str(getattr(agent_wiring, "user_scope", LOCAL_DESKTOP_USER_SCOPE))
     # F37: 多模型对比接线（独立面板；不改动研究观察层热点文件）
@@ -1028,35 +1029,17 @@ def AgentDrawersHost(
             return
         _open_drawer(kind)
 
-    def _setup_resize() -> None:
-        """挂载 page.on_resize（链式保留 prev），宽视口判定随窗口变化更新。"""
+    def _collapse_secondary_when_narrow() -> None:
+        """视口收窄时自动收起第二槽，避免双抽屉并排挤破 1024 最小宽度。
 
-        page = _get_page()
-        if page is None:
-            return
-        resize_prev_holder.current = getattr(page, "on_resize", None)
+        ``ft.use_page_size`` 只负责在尺寸变化时重渲染；抽屉槽位收拢是渲染后的副作用，
+        放在 effect 中执行（依赖视口宽度），不在渲染期改状态。
+        """
 
-        def _on_resize(e: Any) -> None:
-            prev = resize_prev_holder.current
-            if callable(prev):
-                prev(e)
-            width = getattr(e, "width", None)
-            if isinstance(width, int | float) and float(width) > 0:
-                set_viewport_width(float(width))
-                if float(width) < DUAL_DRAWER_MIN_WIDTH and secondary_drawer_ref.current is not None:
-                    # 视口收窄：自动收起第二槽，避免继续并排挤破 1024 最小宽度。
-                    _set_drawer_slots(active_drawer_ref.current, None)
+        if viewport_width and viewport_width < DUAL_DRAWER_MIN_WIDTH and secondary_drawer_ref.current is not None:
+            _set_drawer_slots(active_drawer_ref.current, None)
 
-        page.on_resize = _on_resize
-
-    def _cleanup_resize() -> None:
-        page = _get_page()
-        prev = resize_prev_holder.current
-        resize_prev_holder.current = None
-        if page is not None:
-            page.on_resize = prev
-
-    ft.use_effect(_setup_resize, dependencies=[], cleanup=_cleanup_resize)
+    ft.use_effect(_collapse_secondary_when_narrow, dependencies=[viewport_width])
 
     def _note_nav_intent() -> None:
         """登记一次导航意图（同步递增，供迟到回执判定用户是否已离开）。"""

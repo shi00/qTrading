@@ -157,7 +157,7 @@ def MetricCard(label: str):
   - **不手动订阅**：声明式组件内禁止调用 `I18n.subscribe()` / `I18n.unsubscribe()` / `refresh_locale`。locale 由 View 层独立状态源（通常在根组件由 `use_state` 持有，通过 props/context 下发）驱动重渲染。
   - **VM 不感知 locale**：ViewModel state 不含 locale 字段；VM 只产出 i18n key 与 params（封装为 `Message(key, params)`），View 渲染时按当前 locale 解析：`I18n.get(msg.key, **msg.params)`。
   - **唯一 canonical 示例**见 [§5 ViewModel 消费](#5-viewmodel-消费mvvm-桥接) 中的 `ScreenerView`（`state.status_message` 为 `Message | None`，View 渲染时调用 `I18n.get(state.status_message.key, **state.status_message.params)`，None 时渲染空字符串）。
-- **响应式**：视图栅格经 `ResponsiveRow` + `AppStyles.COL_*` 预置配置统一消费（沿用 Flet 默认断点），客户端断点驱动布局。**不再**实现 `handle_resize` 鸭子分发。`page.on_resize` **默认不订阅**；仅需控件级实时尺寸的局部组件（如 `ui/views/settings_tabs/tier_api_panel.py` 按宽度动态计算列表高度）可在 `use_effect` 内挂载 `page.on_resize`，且必须在 `cleanup` 中恢复挂载前的原处理器（链式调用 prev，避免覆盖其他订阅者）。
+- **响应式**：视图栅格经 `ResponsiveRow` + `AppStyles.COL_*` 预置配置统一消费（沿用 Flet 默认断点），客户端断点驱动布局。**不再**实现 `handle_resize` 鸭子分发。需要控件级实时尺寸的组件统一用 `ft.use_page_size(selector)`（Flet 1.2 起提供，声明式尺寸 hook：内部经 `page._add_resize_listener` 订阅，多组件可并存，卸载时自动退订；传 `selector` 时仅当映射值变化才重渲染，如 `lambda size: float(size.width or 0)`）。**新代码禁止**再手写 `use_effect` + `page.on_resize` 链式挂载/恢复（单槽订阅，多组件会相互覆盖）；既有 `ui/app_layout.py` 与 `ui/views/settings_tabs/tier_api_panel.py` 已按此迁移。渲染期不能改状态：依赖尺寸的收拢/收起等副作用须放进 `use_effect(..., dependencies=[width])`。
 - **下拉刷新**：options 由 state 派生，`use_state` 触发重建即自动绕过 V1 `Prop.__set__` 值相等优化。`refresh_dropdown_options()` 工具函数已在 Phase R.4.1 删除（声明式下不再需要）。
 
 ### 5. ViewModel 消费（MVVM 桥接）
