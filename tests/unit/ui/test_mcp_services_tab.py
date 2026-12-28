@@ -37,7 +37,7 @@ from ui.viewmodels.mcp_services_view_model import (
 
 pytestmark = pytest.mark.unit
 
-_CHILD_ATTRS = ("controls", "content", "action", "title", "subtitle", "cells", "rows")
+_CHILD_ATTRS = ("controls", "content", "action", "title", "subtitle", "cells", "rows", "empty")
 
 
 class _TaskPage(FakePage):
@@ -143,6 +143,25 @@ class TestListStates:
         texts = [control.value for control in _of(view, ft.Text)]
         assert I18n.get("mcp_list_empty") in texts
         assert I18n.get("mcp_not_loaded") not in texts
+
+    def test_empty_state_keeps_table_with_empty_slot(
+        self, monkeypatch: pytest.MonkeyPatch, mock_i18n_state: Any, mock_app_colors_state: Any
+    ) -> None:
+        """空列表保留列结构：核心 DataTable + empty= 承载空态，不整块切换控件树。"""
+
+        view, _vm, _page = _render(monkeypatch, _state(loaded=True, rows=()))
+
+        table = _of(view, ft.DataTable)[0]
+        assert table.scroll == ft.ScrollMode.AUTO
+        assert table.fixed_top_rows == 1
+        assert table.min_content_width == 760
+        assert table.rows == []
+        assert isinstance(table.empty, ft.Control)
+        assert isinstance(table.empty, ft.Container)
+        assert isinstance(table.empty.content, ft.Text)
+        assert table.empty.content.value == I18n.get("mcp_list_empty")
+        # 有界高度容器（1.2 起 scroll 表格必须有界，否则行不构建）
+        assert any(c.height == 360 and c.content is table for c in _of(view, ft.Container))
 
     def test_rows_render_connection_state(
         self, monkeypatch: pytest.MonkeyPatch, mock_i18n_state: Any, mock_app_colors_state: Any

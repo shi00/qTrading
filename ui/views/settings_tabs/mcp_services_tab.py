@@ -405,12 +405,6 @@ def MCPServicesTab(lifecycle: Any | None = None) -> ft.Container:
                 size=AppStyles.FONT_SIZE_BODY_SM,
                 color=AppColors.WARNING,
             )
-        elif not current.rows:
-            body = ft.Text(
-                I18n.get("mcp_list_empty"),
-                size=AppStyles.FONT_SIZE_BODY_SM,
-                color=AppColors.TEXT_SECONDARY,
-            )
         else:
             rows = [
                 ft.DataRow(
@@ -436,19 +430,40 @@ def MCPServicesTab(lifecycle: Any | None = None) -> ft.Container:
                 )
                 for row in current.rows
             ]
-            body = ft.DataTable(
-                columns=[
-                    ft.DataColumn(label=ft.Text(I18n.get("mcp_col_service"))),
-                    ft.DataColumn(label=ft.Text(I18n.get("mcp_col_service_id"))),
-                    ft.DataColumn(label=ft.Text(I18n.get("mcp_col_version")), numeric=True),
-                    ft.DataColumn(label=ft.Text(I18n.get("mcp_col_transport"))),
-                    ft.DataColumn(label=ft.Text(I18n.get("mcp_col_status"))),
-                    ft.DataColumn(label=ft.Text("")),
-                ],
-                rows=rows,
-                heading_row_color=AppColors.TABLE_HEADER_BG,
-                border=ft.Border.all(1, AppColors.DIVIDER),
-                vertical_lines=ft.BorderSide(1, AppColors.DIVIDER),
+            # 1.2 起滚动引擎并入核心 ft.DataTable：scroll / fixed_top_rows / DataColumn.size
+            # 仅在 scroll 非空时生效，且必须处于有界高度容器；空态由 empty= 承载，
+            # 保留列结构（不再整块切换控件树）。
+            body = ft.Container(
+                height=360,
+                content=ft.DataTable(
+                    columns=[
+                        ft.DataColumn(label=ft.Text(I18n.get("mcp_col_service")), size=ft.DataColumnSize.L),
+                        ft.DataColumn(label=ft.Text(I18n.get("mcp_col_service_id")), size=ft.DataColumnSize.L),
+                        ft.DataColumn(
+                            label=ft.Text(I18n.get("mcp_col_version")),
+                            numeric=True,
+                            size=ft.DataColumnSize.S,
+                        ),
+                        ft.DataColumn(label=ft.Text(I18n.get("mcp_col_transport")), size=ft.DataColumnSize.S),
+                        ft.DataColumn(label=ft.Text(I18n.get("mcp_col_status")), size=ft.DataColumnSize.S),
+                        ft.DataColumn(label=ft.Text(""), width=140),
+                    ],
+                    rows=rows,
+                    empty=ft.Container(
+                        content=ft.Text(
+                            I18n.get("mcp_list_empty"),
+                            size=AppStyles.FONT_SIZE_BODY_SM,
+                            color=AppColors.TEXT_SECONDARY,
+                        ),
+                        alignment=ft.Alignment.CENTER,
+                    ),
+                    scroll=ft.ScrollMode.AUTO,
+                    fixed_top_rows=1,
+                    min_content_width=760,
+                    heading_row_color=AppColors.TABLE_HEADER_BG,
+                    border=ft.Border.all(1, AppColors.DIVIDER),
+                    vertical_lines=ft.BorderSide(1, AppColors.DIVIDER),
+                ),
             )
         if current.unreadable_count <= 0:
             return body
