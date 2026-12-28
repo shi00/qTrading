@@ -119,6 +119,14 @@ def DatabaseTab(show_snack_callback: Callable) -> ft.Container:
 
     ft.use_effect(_load_advanced_state, dependencies=[])
 
+    # --- 已持久化数据库配置加载 (D09-08/R16: Keyring 读取经 page.run_task 异步执行) ---
+    def _load_db_config() -> None:
+        page = _get_page()
+        if page is not None:
+            page.run_task(database_config_vm.load_config)
+
+    ft.use_effect(_load_db_config, dependencies=[])
+
     async def _do_save_show_advanced(value: bool) -> None:
         """异步持久化 db_show_advanced 到 AppConfig (R16: IO offload via VM)."""
         try:

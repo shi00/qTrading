@@ -13,6 +13,8 @@ View 渲染时 I18n.get(msg.key, **msg.params)。动态错误消息用 _RAW_MSG_
 - verify_token/update_tier 是 async，在 Flet 事件循环中执行
 - ts.pro_api/trade_cal/ConfigHandler.save_token 等同步 IO
   通过 ThreadPoolManager.run_async(TaskType.IO, ...) offload（R16 合规）
+- 已持久化配置（含 Keyring 中的 Token）由 ``load_config()`` 异步加载，
+  构造期不触碰 Keyring（D09-08：渲染/挂载期同步 Keyring IO 会冻结 Flet 主循环）
 - token 不经 tushare SDK 全局状态（~/tk.csv）传递，全程显式传参 ts.pro_api(token=...)
 """
 
@@ -20,7 +22,7 @@ import asyncio
 import logging
 import os
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from functools import cached_property
 from typing import TYPE_CHECKING
 
@@ -99,7 +101,7 @@ class TushareConfigPanelViewModel(ConfigPanelViewModelBase[TushareConfigState]):
     - Commands as instance methods (stable references)
     - VM 不感知 locale，status_message 用 Message 产出 (key, params)
 
-    消费方直接实例化 VM 以调用 commands（verify_token/update_tier），
+    消费方直接实例化 VM 以调用 commands（load_config/verify_token/update_tier），
     View 通过 use_state + use_effect 订阅 VM state 变化触发重渲染。
     """
 
@@ -117,9 +119,11 @@ class TushareConfigPanelViewModel(ConfigPanelViewModelBase[TushareConfigState]):
         self._on_loading_change = on_loading_change
         self._show_internal_loading = show_internal_loading
         self._state = TushareConfigState()
+        # 用户已修改字段：`load_config()` 不得用已持久化值覆盖（防丢用户输入）
+        self._dirty_fields: set[str] = set()
         self._init_mixin_fields()
-        # 同步初始化 state（从 ConfigHandler 加载配置）
-        self._load_config_to_state()
+        # D09-08: 构造期（渲染/挂载期）零 IO —— 已持久化配置由宿主经
+        # page.run_task(vm.load_config) 在挂载 effect 中异步加载（R16）。
 
     @cached_property
     def _tushare_client(self) -> "TushareClient":
@@ -132,17 +136,68 @@ class TushareConfigPanelViewModel(ConfigPanelViewModelBase[TushareConfigState]):
 
         return TushareClient()
 
-    # --- Config loading ---
+    # --- Config loading（D09-08/R16：Keyring/配置 IO 不得在渲染/挂载期同步执行） ---
+    # 注意：基类同步骨架 reload_config() 对本 VM 不可用（其 _load_config_to_state 已移除，
+    # 同步读 Keyring 违反 R16）；刷新已持久化配置一律调用 load_config()。
 
-    def _load_config_to_state(self) -> None:
-        """从 ConfigHandler 加载配置到 state（同步）。"""
-        token = ConfigHandler.get_token() or ""
-        tier = ConfigHandler.get_tushare_point_tier()
-        self._state = replace(self._state, token=token, tier=tier)
+    _LOAD_CONFIG_TIMEOUT_SECONDS = 15.0
+
+    def _read_persisted_config(self) -> tuple[str, str]:
+        """在工作线程读取已持久化的 (token, tier)（同步 IO，禁止在事件循环线程调用）."""
+        return ConfigHandler.get_token() or "", ConfigHandler.get_tushare_point_tier()
+
+    @log_async_operation(
+        operation_name="tushare_panel_load_config",
+        threshold_ms=PerfThreshold.EXTERNAL_NETWORK,
+    )
+    async def load_config(self) -> bool:
+        """把已持久化配置异步加载进 state（宿主在挂载 effect 中经 page.run_task 触发）。
+
+        - 读取（含 Keyring）经 IO 线程池 + 15s 兜底，不阻塞 Flet 主循环（R16）；
+        - 用户已修改字段（`_dirty_fields`）不被加载结果覆盖；
+        - 读取失败/超时：不改写任何字段，以 error 状态显式提示，不伪装为「无配置」（R21）。
+
+        Returns:
+            是否成功加载。
+
+        Raises:
+            asyncio.CancelledError: 取消时显式传播（R2）。
+        """
+        if self._disposed:
+            return False
+
+        try:
+            token, tier = await asyncio.wait_for(
+                ThreadPoolManager().run_async(TaskType.IO, self._read_persisted_config),
+                timeout=self._LOAD_CONFIG_TIMEOUT_SECONDS,
+            )
+        except asyncio.CancelledError:  # R2: CancelledError 必须传播, 不被 except Exception 吞没
+            raise
+        except Exception as exc:
+            # 超时/读取失败不得让首帧默认值冒充「已读取到的空配置」（R21）
+            logger.warning(
+                "[TushareConfigVM] Failed to load persisted config: %s",
+                DataSanitizer.sanitize_error(exc),
+                exc_info=True,
+            )
+            self._show_error(Message("error_state_load_failed_message"))
+            return False
+
+        if self._disposed:
+            return False
+
+        changes: dict[str, object] = {}
+        if "token" not in self._dirty_fields:
+            changes["token"] = token
+        if "tier" not in self._dirty_fields:
+            changes["tier"] = tier
+        self._set_state(**changes)
+        return True
 
     # --- Update commands ---
 
     def update_token(self, value: str) -> None:
+        self._dirty_fields.add("token")
         self._set_state(token=value)
         self._notify_on_change()
 
@@ -155,6 +210,7 @@ class TushareConfigPanelViewModel(ConfigPanelViewModelBase[TushareConfigState]):
     def set_config(self, config: dict) -> None:
         """批量更新配置字段。"""
         if "token" in config:
+            self._dirty_fields.add("token")
             self._set_state(token=config["token"])
 
     def save(self) -> None:
@@ -184,6 +240,9 @@ class TushareConfigPanelViewModel(ConfigPanelViewModelBase[TushareConfigState]):
         """
         if value == self._state.tier:
             return True
+
+        # 用户显式选择即脏标记：迟到的 load_config 结果不得回退用户选择
+        self._dirty_fields.add("tier")
 
         try:
             success = await ThreadPoolManager().run_async(TaskType.IO, ConfigHandler.set_tushare_point_tier, value)

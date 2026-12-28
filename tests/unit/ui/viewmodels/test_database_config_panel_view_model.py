@@ -106,11 +106,12 @@ class TestStateImmutability:
         assert vm.state.db_info is None
 
 
-# --- Config loading ---
+# --- Config loading (D09-08: 异步加载，构造期零 Keyring IO) ---
 
 
 class TestConfigLoading:
-    def test_load_config_populates_state(self, mock_config_handler):
+    @pytest.mark.asyncio
+    async def test_load_config_populates_state(self, mock_config_handler, mock_thread_pool):
         mock_config_handler.get_db_config.return_value = {
             "host": "db.example.com",
             "port": 3306,
@@ -118,28 +119,36 @@ class TestConfigLoading:
             "database": "mydb",
         }
         vm = _make_vm(mock_config_handler)
+        assert await vm.load_config() is True
         assert vm.state.host == "db.example.com"
         assert vm.state.port == "3306"
         assert vm.state.user == "admin"
         assert vm.state.database == "mydb"
 
-    def test_load_config_defaults_when_empty(self, mock_config_handler):
+    @pytest.mark.asyncio
+    async def test_load_config_defaults_when_empty(self, mock_config_handler, mock_thread_pool):
         mock_config_handler.get_db_config.return_value = {}
         vm = _make_vm(mock_config_handler)
+        assert await vm.load_config() is True
         assert vm.state.host == "localhost"
         assert vm.state.port == "5432"
         assert vm.state.user == "postgres"
         assert vm.state.database == "astock"
 
-    def test_load_password_true_loads_password(self, mock_config_handler):
+    @pytest.mark.asyncio
+    async def test_load_password_true_loads_password(self, mock_config_handler, mock_thread_pool):
         mock_config_handler.get_db_password.return_value = "secret123"
         vm = _make_vm(mock_config_handler, load_password=True)
+        assert await vm.load_config() is True
         assert vm.state.password == "secret123"
 
-    def test_load_password_false_does_not_load_password(self, mock_config_handler):
+    @pytest.mark.asyncio
+    async def test_load_password_false_does_not_load_password(self, mock_config_handler, mock_thread_pool):
         mock_config_handler.get_db_password.return_value = "secret123"
         vm = _make_vm(mock_config_handler, load_password=False)
+        assert await vm.load_config() is True
         assert vm.state.password == ""
+        mock_config_handler.get_db_password.assert_not_called()
 
 
 # --- Update commands ---
@@ -285,11 +294,12 @@ class TestGetSetConfig:
         assert len(received) == 1
 
 
-# --- reload_config ---
+# --- load_config (async, R16) ---
 
 
-class TestReloadConfig:
-    def test_reload_config_reloads_from_config_handler(self, mock_config_handler):
+class TestLoadConfigCommand:
+    @pytest.mark.asyncio
+    async def test_load_config_reloads_from_config_handler(self, mock_config_handler, mock_thread_pool):
         vm = _make_vm(mock_config_handler)
         # 修改 state
         vm.update_host("modified")
@@ -301,15 +311,217 @@ class TestReloadConfig:
             "user": "postgres",
             "database": "astock",
         }
-        vm.reload_config()
-        assert vm.state.host == "reloaded.com"
+        assert await vm.load_config() is True
+        # dirty 字段（用户已改）不被加载结果覆盖
+        assert vm.state.host == "modified"
+        assert vm.state.database == "astock"
 
-    def test_reload_config_notifies_subscribers(self, mock_config_handler):
+    @pytest.mark.asyncio
+    async def test_load_config_notifies_subscribers(self, mock_config_handler, mock_thread_pool):
         vm = _make_vm(mock_config_handler)
         received: list[DatabaseConfigState] = []
         vm.subscribe(lambda s: received.append(s))
-        vm.reload_config()
+        assert await vm.load_config() is True
         assert len(received) == 1
+
+
+class TestAsyncConfigLoadSafety:
+    """D09-08 对抗性守护：构造零 Keyring IO / IO 线程池 / R21 / R2 / dispose / 保存防覆盖。"""
+
+    def test_constructor_does_not_touch_keyring(self, monkeypatch):
+        """构造期（渲染/挂载期）不得同步调用系统 Keyring（R16）。"""
+        keyring_calls: list[tuple] = []
+
+        def _record(*args, **kwargs):
+            keyring_calls.append((args, kwargs))
+            return None
+
+        monkeypatch.setattr("keyring.get_password", _record)
+        monkeypatch.setattr("keyring.set_password", _record)
+
+        vm = DatabaseConfigPanelViewModel(load_password=True)
+
+        assert keyring_calls == []
+        assert vm.state.host == "localhost"
+        assert vm.state.password == ""
+        # 模式解析同样延迟到 load_config（未加载前不得展示猜测出的「当前生效模式」）
+        assert vm.state.mode_resolution is None
+
+    @pytest.mark.asyncio
+    async def test_load_config_offloads_read_to_io_pool(self, mock_config_handler, mock_thread_pool):
+        """R16：连接配置与密码读取必须经 ThreadPoolManager + TaskType.IO。"""
+        mock_config_handler.get_db_password.return_value = "stored_pass"
+        vm = _make_vm(mock_config_handler, load_password=True)
+
+        assert await vm.load_config() is True
+
+        mock_thread_pool.run_async.assert_awaited_once()
+        assert mock_thread_pool.run_async.call_args.args[0] == TaskType.IO
+        assert vm.state.password == "stored_pass"
+
+    @pytest.mark.asyncio
+    async def test_load_config_preserves_dirty_password(self, mock_config_handler, mock_thread_pool):
+        """加载结果不得覆盖用户已输入的密码。"""
+        mock_config_handler.get_db_password.return_value = "stored_pass"
+        vm = _make_vm(mock_config_handler, load_password=True)
+        vm.update_password("typed_pass")
+
+        assert await vm.load_config() is True
+
+        assert vm.state.password == "typed_pass"
+
+    @pytest.mark.asyncio
+    async def test_load_config_read_failure_is_not_disguised_as_empty_config(
+        self, mock_config_handler, mock_thread_pool
+    ):
+        """R21：读取失败必须显式报错，不得伪装成「无配置且正常」。"""
+        mock_config_handler.get_db_password.side_effect = RuntimeError("keyring backend locked")
+        vm = _make_vm(mock_config_handler, load_password=True)
+
+        assert await vm.load_config() is False
+
+        assert vm.state.status_type == "error"
+        assert vm.state.status_message is not None
+        assert vm.state.status_message.key == "error_state_load_failed_message"
+
+    @pytest.mark.asyncio
+    async def test_load_config_timeout_is_not_disguised_as_empty_config(self, mock_config_handler, mock_thread_pool):
+        """R21：Keyring 超时必须显式报错。"""
+
+        def _timeout_and_close(coro, timeout=None):
+            coro.close()
+            raise TimeoutError("keyring read timed out")
+
+        with patch(
+            "ui.viewmodels.database_config_panel_view_model.asyncio.wait_for",
+            side_effect=_timeout_and_close,
+        ):
+            vm = _make_vm(mock_config_handler, load_password=True)
+            assert await vm.load_config() is False
+
+        assert vm.state.status_type == "error"
+        assert vm.state.status_message is not None
+        assert vm.state.status_message.key == "error_state_load_failed_message"
+
+    @pytest.mark.asyncio
+    async def test_load_config_propagates_cancelled_error(self, mock_config_handler, mock_thread_pool):
+        """R2：取消必须显式传播。"""
+        vm = _make_vm(mock_config_handler, load_password=True)
+        mock_thread_pool.run_async = AsyncMock(side_effect=asyncio.CancelledError())
+
+        with pytest.raises(asyncio.CancelledError) as exc_info:
+            await vm.load_config()
+
+        assert type(exc_info.value) is asyncio.CancelledError
+        # 取消不是读取失败：不得置 error 状态
+        assert vm.state.status_message is None
+
+    @pytest.mark.asyncio
+    async def test_load_config_result_ignored_after_dispose(self, mock_config_handler):
+        """卸载（dispose）后迟到的加载结果不得写入已销毁 state。"""
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def _slow(task_type, func, *args, **kwargs):
+            started.set()
+            await release.wait()
+            return func(*args, **kwargs)
+
+        mock_tpm = MagicMock()
+        mock_tpm.run_async = AsyncMock(side_effect=_slow)
+        mock_config_handler.get_db_password.return_value = "late_pass"
+
+        with patch(
+            "ui.viewmodels.database_config_panel_view_model.ThreadPoolManager",
+            return_value=mock_tpm,
+        ):
+            vm = _make_vm(mock_config_handler, load_password=True)
+            task = asyncio.create_task(vm.load_config())
+            await started.wait()
+            vm.dispose()
+            release.set()
+
+            assert await task is False
+
+        assert vm.state.password == ""
+
+    @pytest.mark.asyncio
+    async def test_save_config_waits_for_load_before_persisting(self, mock_config_handler, mock_thread_pool):
+        """未加载完成即保存：必须先补齐加载，不得把空密码写回覆盖已存凭据（R21）。"""
+        mock_config_handler.get_db_password.return_value = "stored_pass"
+        vm = _make_vm(mock_config_handler, load_password=True)
+
+        with patch("ui.viewmodels.database_config_panel_view_model.DatabaseConfigService") as mock_svc:
+            mock_svc.test_connection = AsyncMock(return_value=_success_result())
+            mock_svc.ensure_tables_exist = AsyncMock(return_value=(True, ""))
+            assert await vm.save_config() is True
+
+        assert mock_config_handler.save_db_config.call_args.kwargs["password"] == "stored_pass"
+
+    @pytest.mark.asyncio
+    async def test_save_config_fail_closed_when_config_cannot_be_loaded(self, mock_config_handler, mock_thread_pool):
+        """配置读取失败时保存必须 fail-closed（不落盘、不报成功）。"""
+        mock_config_handler.get_db_password.side_effect = RuntimeError("keyring backend locked")
+        vm = _make_vm(mock_config_handler, load_password=True)
+
+        with patch("ui.viewmodels.database_config_panel_view_model.DatabaseConfigService") as mock_svc:
+            mock_svc.test_connection = AsyncMock()
+            assert await vm.save_config() is False
+            mock_svc.test_connection.assert_not_called()
+
+        mock_config_handler.save_db_config.assert_not_called()
+        assert vm.state.status_type == "error"
+
+    @pytest.mark.asyncio
+    async def test_test_connection_waits_for_load_before_using_password(self, mock_config_handler, mock_thread_pool):
+        """未加载完成即测试连接：必须先补齐加载，不得用首帧空密码发起必失败的认证。"""
+        mock_config_handler.get_db_password.return_value = "stored_pass"
+        vm = _make_vm(mock_config_handler, load_password=True)
+
+        with patch("ui.viewmodels.database_config_panel_view_model.DatabaseConfigService") as mock_svc:
+            mock_svc.test_connection = AsyncMock(return_value=_success_result())
+            mock_svc.get_database_info = AsyncMock(return_value=None)
+            assert await vm.test_connection() is True
+
+        assert mock_svc.test_connection.call_args.kwargs["password"] == "stored_pass"
+
+    @pytest.mark.asyncio
+    async def test_late_load_does_not_revert_refreshed_mode_resolution(self, mock_config_handler, mock_thread_pool):
+        """迟到的 load_config 不得用旧解析结果回退已刷新的模式身份展示。"""
+        mock_config_handler.resolve_database_mode.return_value = _external_resolution(configured=DatabaseMode.EMBEDDED)
+        mock_config_handler.save_database_mode.return_value = True
+        vm = _make_vm(mock_config_handler)
+        assert await vm.load_config() is True
+
+        with patch.object(DatabaseConfigPanelViewModel, "_has_active_database_operation", return_value=False):
+            assert await vm.switch_to_embedded_mode() is True
+
+        # 迟到加载读到的是切换前的旧解析（configured 仍为 EXTERNAL）
+        mock_config_handler.resolve_database_mode.return_value = _external_resolution(configured=DatabaseMode.EXTERNAL)
+        assert await vm.load_config() is True
+
+        assert vm.state.mode_resolution is not None
+        assert vm.state.mode_resolution.configured_mode is DatabaseMode.EMBEDDED
+
+    @pytest.mark.asyncio
+    async def test_active_mode_frozen_on_first_successful_load(self, mock_config_handler, mock_thread_pool):
+        """UIR-F15-001：首次成功加载冻结「当前生效模式」，保存偏好后不误显示为已生效。"""
+        mock_config_handler.resolve_database_mode.return_value = _external_resolution(configured=DatabaseMode.EMBEDDED)
+        vm = _make_vm(mock_config_handler)
+        assert await vm.load_config() is True
+        assert vm.state.mode_resolution is not None
+        assert vm.state.mode_resolution.mode is DatabaseMode.EXTERNAL
+
+        mock_config_handler.save_database_mode.return_value = True
+        mock_config_handler.resolve_database_mode.return_value = _external_resolution(configured=DatabaseMode.EMBEDDED)
+        with patch.object(DatabaseConfigPanelViewModel, "_has_active_database_operation", return_value=False):
+            assert await vm.switch_to_embedded_mode() is True
+
+        assert vm.state.mode_resolution is not None
+        # 当前生效模式仍为进程启动时的 EXTERNAL，configured 变为 EMBEDDED（重启后生效）
+        assert vm.state.mode_resolution.mode is DatabaseMode.EXTERNAL
+        assert vm.state.mode_resolution.configured_mode is DatabaseMode.EMBEDDED
+        assert vm.state.mode_resolution.restart_required is True
 
 
 # --- validate ---
@@ -1162,6 +1374,8 @@ class TestModeSwitchCommands:
         mock_config_handler.save_database_mode.return_value = True
         on_save = MagicMock()
         vm = _make_vm(mock_config_handler, on_save_callback=on_save, activate_mode_on_save=True)
+        # D09-08：模式冻结改在首次成功加载时进行（构造期不再同步读配置）
+        assert await vm.load_config() is True
 
         with (
             patch("ui.viewmodels.database_config_panel_view_model.DatabaseConfigService") as mock_svc,
@@ -1227,6 +1441,8 @@ class TestModeSwitchCommands:
         ]
         mock_config_handler.save_database_mode.return_value = True
         vm = _make_vm(mock_config_handler)
+        # D09-08：模式冻结改在首次成功加载时进行（构造期不再同步读配置）
+        assert await vm.load_config() is True
 
         with patch.object(DatabaseConfigPanelViewModel, "_has_active_database_operation", return_value=False):
             result = await vm.switch_to_embedded_mode()
