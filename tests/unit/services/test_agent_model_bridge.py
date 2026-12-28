@@ -49,6 +49,7 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    ModelSource,
     PartDeltaEvent,
     PartStartEvent,
     RetryFeedbackPart,
@@ -384,6 +385,7 @@ class TestBuildChatTurnRequest:
                     TextPart(content="hello"),
                     ToolCallPart(tool_name="search", args={"q": 1}, tool_call_id="c1"),
                     ToolCallPart(tool_name="search", args={"q": 2}, tool_call_id="c2"),
+                    ToolCallPart(tool_name="search", args={"q": 3}, tool_call_id="c3"),
                     ThinkingPart(content="hmm"),
                 ]
             ),
@@ -396,6 +398,12 @@ class TestBuildChatTurnRequest:
                         tool_call_id="c2",
                         outcome="retried",
                     ),
+                    ToolReturnPart(
+                        tool_name="search",
+                        content="策略拒绝执行该工具调用",
+                        tool_call_id="c3",
+                        outcome="denied",
+                    ),
                 ]
             ),
         ]
@@ -404,7 +412,7 @@ class TestBuildChatTurnRequest:
         )
         assert request.model_call_id == "mc-x"
         assert request.instructions == ("sys",)
-        assert [m.role for m in request.messages] == ["user", "assistant", "tool", "tool"]
+        assert [m.role for m in request.messages] == ["user", "assistant", "tool", "tool", "tool"]
         part0 = request.messages[0].content_parts[0]
         assert isinstance(part0, TextContentPart)
         assert part0.text == "hi"
@@ -412,7 +420,7 @@ class TestBuildChatTurnRequest:
         part1 = request.messages[1].content_parts[0]
         assert isinstance(part1, TextContentPart)
         assert part1.text == "hello"
-        assert len(request.messages[1].assistant_tool_calls) == 2
+        assert len(request.messages[1].assistant_tool_calls) == 3
         assert request.messages[1].assistant_tool_calls[0].arguments_json == json.dumps({"q": 1}, sort_keys=True)
         assert request.messages[1].assistant_tool_calls[0].call_id == "c1"
         # tool_call_id 严格配对
@@ -425,6 +433,11 @@ class TestBuildChatTurnRequest:
         # 否则执行器闭包解析把它判为不合法来源并阻断正常工具后续轮
         assert request.messages[2].metadata == {}
         assert request.messages[3].metadata == {}
+        # MIG-07：护栏拒绝（outcome='denied'）仍按工具结果投影，不丢配对、不改写正文
+        assert request.messages[4].tool_call_id == "c3"
+        denied_part = request.messages[4].content_parts[0]
+        assert isinstance(denied_part, TextContentPart)
+        assert denied_part.text == "策略拒绝执行该工具调用"
 
     @pytest.mark.asyncio
     async def test_cache_static_instructions_exclude_dynamic_parts(self):
@@ -883,6 +896,61 @@ class TestBuildChatTurnRequest:
         assert framed.endswith("</pyai:conversation_summary>")
         assert "此前摘要正文" in framed
         assert user_messages[1].content_parts[0].text == "继续"
+
+    @pytest.mark.asyncio
+    async def test_prepare_messages_renders_local_compaction_and_data_frames_end_to_end(self):
+        """MIG-04：真实 ``Agent.run`` → ``Model.prepare_messages`` → 本桥全链路投影。
+
+        2.83.0 起请求侧本地 ``CompactionPart`` 由框架降权渲染为 ``<pyai:conversation_summary>``
+        + 独立系统口吻注记，data 能力部件渲染为 ``<pyai:data kind="...">`` 帧；直调
+        ``build_chat_turn_request`` 的用例只覆盖防御线，这里补端到端：框架预处理后的
+        消息进入本桥仍逐字保留帧，且不再有 ``CompactionPart`` 泄漏。
+        """
+
+        from pydantic_ai import Agent
+        from pydantic_ai.models.function import FunctionModel
+        from pydantic_ai_harness.planning import PlanReminderPart
+
+        class _WireLikeFunctionModel(FunctionModel):
+            """与生产 ``GatewayModel`` 一致：未声明自行渲染压缩摘要（基类默认 False）。"""
+
+            _renders_compaction_summary = False
+
+        captured: list[ModelMessage] = []
+
+        def handler(messages: list[ModelMessage], _info: Any) -> ModelResponse:
+            captured.extend(messages)
+            return ModelResponse(parts=[TextPart("收到")])
+
+        agent: Agent[None, str] = Agent(_WireLikeFunctionModel(handler))  # type: ignore[arg-type]  # 测试桩模型不区分依赖类型
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[CompactionPart(content="此前摘要正文", metadata={"receipts": 2})]),
+            # 与 harness `Planning` 记录计划的同一来源（模型自身写入 → authority 'none'）
+            ModelRequest(parts=[PlanReminderPart(content="- 步骤一", source=ModelSource("agent"))]),
+            ModelRequest(parts=[UserPromptPart(content="继续")]),
+        ]
+
+        await agent.run("继续", message_history=history)
+
+        # 框架预处理后不再有 CompactionPart 泄漏（已降权为数据帧）
+        assert not any(
+            isinstance(part, CompactionPart) for message in captured for part in getattr(message, "parts", ())
+        )
+
+        request = build_chat_turn_request(
+            captured,
+            _settings(),
+            _params(),
+            tool_schema_version="v1",
+            model_call_id=_MC,
+        )
+        wire_text = "\n".join(
+            part.text for message in request.messages for part in getattr(message, "content_parts", [])
+        )
+        assert "<pyai:conversation_summary>" in wire_text
+        assert "此前摘要正文" in wire_text
+        assert '<pyai:data kind="planning.plan_reminder">' in wire_text
+        assert "- 步骤一" in wire_text
 
     @pytest.mark.asyncio
     async def test_compaction_part_truncation_maps_to_framed_user_text(self):

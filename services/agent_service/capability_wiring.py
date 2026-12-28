@@ -950,6 +950,10 @@ def build_leaf_request_capabilities(
         # ADR-0022：摘要 Agent 独立运行，外层叶能力不会到达；在此注入 ``DBOSDurability``
         # 使摘要模型请求成为同一 workflow 的 DBOS step——崩溃重放读取已记录摘要结果，
         # 不重复调用摘要模型（步骤名独立，避免与叶外层模型 step 冲突）。
+        # LIVE-05b（1.0.0 复核）：内层不是冗余——上游字段文档明确「The summary runs on
+        # its own `Agent`, so capabilities on the outer agent do not run on it」，
+        # 且 ``pydantic_ai.durable_exec.dbos`` 无 ContextVar 透传机制，故移除会让摘要
+        # 模型请求退回非 durable（重放重复调用）。
         "summarization_capabilities": (
             # OPT-02：摘要请求可抢占（崩溃重放直接重做，回报是纯函数式重算）。
             DBOSDurability(name=LEAF_SUMMARY_DURABILITY_NAME, model_step_config=StepConfig(preemptible=True)),

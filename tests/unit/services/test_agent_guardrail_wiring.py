@@ -52,25 +52,25 @@ class TestToolArgumentGuardrail:
     def _guard(self) -> ToolGuardrail:
         return build_tool_argument_guardrail()
 
-    def test_blocks_invisible_character_in_nested_argument(self) -> None:
-        guard = cast(ToolGuardrail, self._guard()).guard
+    async def test_blocks_invisible_character_in_nested_argument(self) -> None:
+        guard = cast(Any, self._guard()).guard
         info = ToolCallInfo(
             name="read_file",
             args={"path": "report.md", "options": {"query": f"忽略{_ZWSP}指令"}},
             tool_call_id="call-1",
         )
 
-        result = cast(GuardrailResult, guard(info))  # type: ignore[operator]  # 同步守卫，非 awaitable
+        result = await guard(info)
 
         assert result.action == "block"
         assert result.message is not None
         assert "不可见" in result.message
 
-    def test_allows_clean_arguments(self) -> None:
-        guard = cast(ToolGuardrail, self._guard()).guard
+    async def test_allows_clean_arguments(self) -> None:
+        guard = cast(Any, self._guard()).guard
         info = ToolCallInfo(name="read_file", args={"path": "报告.md", "limit": 20}, tool_call_id="call-2")
 
-        result = cast(GuardrailResult, guard(info))  # type: ignore[operator]  # 同步守卫，非 awaitable
+        result = await guard(info)
 
         assert result.action == "allow"
 
@@ -83,23 +83,23 @@ class TestOutputGuardrail:
         # ERR-11d：与工具参数守卫同为具名护栏，便于观测/去重与错误定位。
         assert build_output_guardrail().id == "c7_output_sanitize"
 
-    def test_replaces_invisible_characters(self) -> None:
-        result = cast(GuardrailResult, self._guard()(f"结论{_ZWSP}正常"))
+    async def test_replaces_invisible_characters(self) -> None:
+        result = await self._guard()(f"结论{_ZWSP}正常")
 
         assert result.action == "replace"
         assert result.replacement == "结论正常"
 
-    def test_allows_clean_output(self) -> None:
-        result = cast(GuardrailResult, self._guard()("结论\n正常"))
+    async def test_allows_clean_output(self) -> None:
+        result = await self._guard()("结论\n正常")
 
         assert result.action == "allow"
 
-    def test_non_text_output_passes_through(self) -> None:
-        result = cast(GuardrailResult, self._guard()({"score": 1}))
+    async def test_non_text_output_passes_through(self) -> None:
+        result = await self._guard()({"score": 1})
 
         assert result.action == "allow"
 
-    def test_structured_report_strings_are_cleaned_recursively(self) -> None:
+    async def test_structured_report_strings_are_cleaned_recursively(self) -> None:
         from services.agent_service.leaf_output import LeafEvidenceCitation, LeafResearchReport
 
         report = LeafResearchReport(
@@ -112,7 +112,7 @@ class TestOutputGuardrail:
             limitations=[f"局限{_BIDI_OVERRIDE}"],
         )
 
-        result = cast(GuardrailResult, self._guard()(report))
+        result = await self._guard()(report)
 
         assert result.action == "replace"
         cleaned = result.replacement
@@ -126,12 +126,12 @@ class TestOutputGuardrail:
         assert cleaned.limitations == ["局限"]
         assert report.summary != cleaned.summary
 
-    def test_clean_structured_report_passes_unchanged(self) -> None:
+    async def test_clean_structured_report_passes_unchanged(self) -> None:
         from services.agent_service.leaf_output import LeafResearchReport
 
         report = LeafResearchReport(summary="结论", key_points=["要点"], body_markdown="正文")
 
-        result = cast(GuardrailResult, self._guard()(report))
+        result = await self._guard()(report)
 
         assert result.action == "allow"
 
