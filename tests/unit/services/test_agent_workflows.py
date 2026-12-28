@@ -36,6 +36,7 @@ from dbos import DBOS
 from services.agent_service.workflows import (
     ANSWER_MESSAGE_TOPIC,
     LEAF_EXECUTE_STEP_NAME,
+    LEAF_STARTED_STEP_NAME,
     LEAF_TERMINAL_STEP_NAME,
     ActualInputBinderRegistry,
     ActualInputBinding,
@@ -77,6 +78,7 @@ from services.agent_service.workflows import (
     leaf_ticket_slot_id,
     leaf_workflow_id,
     receive_pending_answers,
+    record_leaf_started,
     record_leaf_terminal,
     record_plan_admission,
     record_research_terminal_state,
@@ -722,6 +724,21 @@ def test_terminal_outcome_maps_cancelled_without_execution_to_unknown() -> None:
     )
 
 
+def test_terminal_outcome_maps_cancelled_after_start_to_failed() -> None:
+    """已进入执行但无成果的取消（可抢占 step 被抢占）→ failed 且退出已核，票据可放空。
+
+    实测 DBOS 3.7.0：取消后拒绝任何后续 step（Aborting function），叶不可能再产出
+    成果；继续报 unknown 会让父 DAG 票据永久占用。
+    """
+    outcome = _terminal_outcome("a", state="CANCELLED", output=None, started=True)
+    assert outcome == NodeOutcome(
+        node_id="a",
+        state="failed",
+        error_code="leaf_workflow_cancelled",
+        exit_verified=True,
+    )
+
+
 def test_terminal_outcome_projects_outcome_recorded_after_cancel() -> None:
     """取消时 IO 在途、随后落盘的真实成果优先投影，不被 ended 覆盖。"""
     outcome = _terminal_outcome(
@@ -776,17 +793,27 @@ def test_leaf_step_evidence_reads_execute_step(monkeypatch: pytest.MonkeyPatch) 
         ]
 
     monkeypatch.setattr(DBOS, "list_workflow_steps_async", fake_steps)
-    assert asyncio.run(_leaf_step_evidence("wf:a")) == (True, _outcome("a", state="partial").to_wire())
+    assert asyncio.run(_leaf_step_evidence("wf:a")) == (True, True, _outcome("a", state="partial").to_wire())
 
 
 def test_leaf_step_evidence_absent(monkeypatch: pytest.MonkeyPatch) -> None:
-    """无任何 step 落盘（未执行/在途）→ 实际退出与成果覆盖均未知。"""
+    """无任何 step 落盘（未执行/在途）→ 未进入执行、实际退出与成果覆盖均未知。"""
 
     async def fake_steps(workflow_id: str) -> list[dict[str, object]]:
         return []
 
     monkeypatch.setattr(DBOS, "list_workflow_steps_async", fake_steps)
-    assert asyncio.run(_leaf_step_evidence("wf:a")) == (False, None)
+    assert asyncio.run(_leaf_step_evidence("wf:a")) == (False, False, None)
+
+
+def test_leaf_step_evidence_started_without_outcome(monkeypatch: pytest.MonkeyPatch) -> None:
+    """可抢占 step 取消实测：只留下启动证据行、无任何成果行 → 已进入执行但无成果。"""
+
+    async def fake_steps(workflow_id: str) -> list[dict[str, object]]:
+        return [{"function_name": LEAF_STARTED_STEP_NAME, "output": True}]
+
+    monkeypatch.setattr(DBOS, "list_workflow_steps_async", fake_steps)
+    assert asyncio.run(_leaf_step_evidence("wf:a")) == (True, False, None)
 
 
 def test_leaf_step_evidence_prefers_terminal_step(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -799,7 +826,23 @@ def test_leaf_step_evidence_prefers_terminal_step(monkeypatch: pytest.MonkeyPatc
         ]
 
     monkeypatch.setattr(DBOS, "list_workflow_steps_async", fake_steps)
-    assert asyncio.run(_leaf_step_evidence("wf:a")) == (True, _outcome("a", state="partial").to_wire())
+    assert asyncio.run(_leaf_step_evidence("wf:a")) == (True, True, _outcome("a", state="partial").to_wire())
+
+
+def test_record_leaf_started_marks_execution_entry() -> None:
+    """叶启动证据 step：载荷解码核验后返回 True（不投影业务成果）。"""
+
+    payload = build_leaf_payload(execution_id="exec-1", round_id="round-1", plan_digest="b" * 64, node=_node("a"))
+
+    assert asyncio.run(record_leaf_started(payload)) is True
+
+
+def test_record_leaf_started_rejects_corrupt_payload() -> None:
+    """启动证据不得为损坏载荷落盘（结构核验先于任何执行）。"""
+
+    with pytest.raises(AgentValidationError) as excinfo:
+        asyncio.run(record_leaf_started({"version": "bogus"}))
+    assert excinfo.value.code == "missing_field"
 
 
 def test_record_leaf_terminal_records_verified_wire() -> None:

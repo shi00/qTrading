@@ -1017,7 +1017,9 @@ def _gated_launcher(*, launch_allowed: bool) -> Callable[[AgentRuntimeHandle], N
 
 #: 工作流代码修订：Agent 主回合/压缩原生化等改变运行语义的版本递增，
 #: 使旧在途 workflow 不与新代码重放混淆（产品版本仍以 pyproject 为唯一正本）。
-AGENT_WORKFLOW_CODE_REVISION: Final[str] = "9"
+#: `"10"`：叶 workflow 新增启动证据 step（`agent_leaf_started`），步骤序列变更
+#: 须隔离升级前后的在途叶（LIVE-02）。
+AGENT_WORKFLOW_CODE_REVISION: Final[str] = "10"
 
 
 def _read_pyproject_version() -> str | None:

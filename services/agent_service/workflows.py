@@ -76,6 +76,9 @@ LEAF_WORKFLOW_NAME: Final[str] = "agent_leaf"
 #: 叶执行 step 稳定名（旧在途叶 workflow 的叶执行段，保留兼容；新叶在 workflow
 #: 代码内执行，只把终态事实作为 :data:`LEAF_TERMINAL_STEP_NAME` 的记录）。
 LEAF_EXECUTE_STEP_NAME: Final[str] = "agent_leaf_execute"
+#: 叶启动证据 step 稳定名（叶进入执行的第一条持久记录；取消路径据此核对「实际
+#: 已进入执行」，与「启动隔离从未执行」区分，见 :func:`_terminal_outcome`）。
+LEAF_STARTED_STEP_NAME: Final[str] = "agent_leaf_started"
 #: 叶终态落盘 step 稳定名（叶终态事实的持久记录；父 workflow 的完成判定检查点）。
 LEAF_TERMINAL_STEP_NAME: Final[str] = "agent_leaf_terminal"
 #: 叶终态核查 step 稳定名（父 workflow 的完成判定检查点，B1 重放面）。
@@ -1908,6 +1911,21 @@ async def record_leaf_terminal(payload: dict[str, Any], wire: dict[str, Any]) ->
     return wire
 
 
+@DBOS.step(name=LEAF_STARTED_STEP_NAME)
+async def record_leaf_started(payload: dict[str, Any]) -> bool:
+    """固化「叶已进入执行」证据：载荷解码核验后返回 ``True``（不投影业务成果）。
+
+    取消后 DBOS 拒绝任何后续 step（实测 3.7.0：``DBOSWorkflowCancelledError``
+    「Aborting function」），故取消收尾无法再落盘；唯一可依赖的持久事实就是取消
+    之前已记录的行。本 step 先于叶运行记录，使父 workflow 能区分「已进入执行但被
+    取消（不再产出成果，可核退出）」与「启动隔离从未执行（退出未知）」，见
+    :func:`_terminal_outcome`。
+    """
+
+    decode_leaf_payload(payload)
+    return True
+
+
 @DBOS.workflow(name=LEAF_WORKFLOW_NAME, serialization_type=WorkflowSerializationFormat.PORTABLE)
 async def run_leaf_workflow(payload: dict[str, Any]) -> dict[str, Any]:
     """一层叶 workflow（独立上下文；不暴露继续委派）。
@@ -1918,6 +1936,7 @@ async def run_leaf_workflow(payload: dict[str, Any]) -> dict[str, Any]:
     """
 
     context = decode_leaf_payload(payload)
+    await record_leaf_started(payload)
     outcome = await LeafRuntimeRegistry.require()(context)
     if outcome.node_id != context.node.node_id:
         _fail("outcome_identity_mismatch", "$.node_outcome.node_id")
@@ -1934,30 +1953,36 @@ _LEAF_EVIDENCE_STATUSES: Final[frozenset[str]] = frozenset(
 )
 
 
-async def _leaf_step_evidence(workflow_id: str) -> tuple[bool, object]:
-    """读取叶执行记录的落盘成果：``(已有执行记录, 已落盘成果)``。
+async def _leaf_step_evidence(workflow_id: str) -> tuple[bool, bool, object]:
+    """读取叶落盘记录：``(已进入执行, 已有执行记录, 已落盘成果)``。
 
     新叶的终态事实记在 :data:`LEAF_TERMINAL_STEP_NAME`（叶运行在 workflow 代码内，
-    本 step 只固化终态）；在途旧叶 workflow 仍是 :data:`LEAF_EXECUTE_STEP_NAME`，
-    故优先终态记录、回退旧执行记录。
+    本 step 只固化终态），启动证据记在 :data:`LEAF_STARTED_STEP_NAME`；在途旧叶
+    workflow 仍是 :data:`LEAF_EXECUTE_STEP_NAME`，故优先终态记录、回退旧执行记录
+    （旧记录同时构成启动证据）。
 
-    DBOS 默认不抢占在途 step（``preemptible=False``）：取消可能先落到工作流状态，
-    而在途 IO 结束后仍会把记录写入 step。故只能在记录落盘后断言「实际退出」，不得
-    据原生状态冒充（R04）。
+    实测（真 DBOS 3.7.0 + 真 PG）：``StepConfig(preemptible=True)`` 的在途 step 被
+    取消后**不写任何 step 行**，且取消后任何后续 step 均被拒绝
+    （``DBOSWorkflowCancelledError``「Aborting function」）。故「有启动记录、无成果
+    记录、状态 CANCELLED」即已核退出且确定无成果；无任何记录才是「从未执行」。
     """
 
+    started = False
     terminal_recorded, terminal_output = False, None
     executed_recorded, executed_output = False, None
     for step in await DBOS.list_workflow_steps_async(workflow_id):
-        if step["function_name"] == LEAF_TERMINAL_STEP_NAME:
+        name = step["function_name"]
+        if name in (LEAF_STARTED_STEP_NAME, LEAF_EXECUTE_STEP_NAME, LEAF_TERMINAL_STEP_NAME):
+            started = True
+        if name == LEAF_TERMINAL_STEP_NAME:
             terminal_recorded, terminal_output = True, step["output"]
-        elif step["function_name"] == LEAF_EXECUTE_STEP_NAME:
+        elif name == LEAF_EXECUTE_STEP_NAME:
             executed_recorded, executed_output = True, step["output"]
     if terminal_recorded:
-        return True, terminal_output
+        return started, True, terminal_output
     if executed_recorded:
-        return True, executed_output
-    return False, None
+        return started, True, executed_output
+    return started, False, None
 
 
 def _terminal_outcome(
@@ -1965,6 +1990,7 @@ def _terminal_outcome(
     *,
     state: str,
     output: object,
+    started: bool = False,
     executed: bool = False,
     step_output: object = None,
 ) -> NodeOutcome | None:
@@ -1973,17 +1999,20 @@ def _terminal_outcome(
     原生状态、实际退出与成果覆盖分开核对，互不冒充（R04）：
 
     - ``state`` 为 DBOS 原生状态，本身不等于业务结论；
-    - ``executed`` 表示叶执行 step 已有落盘记录（实际 IO 已结束并有可核对结果）；
+    - ``started`` 表示叶已进入执行（启动证据 step 已落盘）；
+    - ``executed`` 表示叶终态/执行 step 已有落盘记录（实际 IO 已结束且有可核对结果）；
     - ``step_output`` 为已落盘成果——取消/工作流级错误后到达的成果仍按真实成果
       投影（含 ``partial``），不被 ``ended``/``failed`` 覆盖。
 
     - ``SUCCESS``：返回值必须是本节点的封闭终态 wire（身份核验）；
     - 有落盘成果：直接投影该成果（实际退出已核）；
     - ``ERROR`` / 恢复耗尽：``failed``（通用错误码，明细留在 DBOS 状态，R9）；
-    - ``CANCELLED``：已有执行记录但无成果（step 报错）→ ``failed``（退出已核）；
-      无任何执行记录（如启动隔离取消）→ ``unknown`` + ``exit_verified=False``：
-      执行已结束但成果不可知，**不得**报成 ``ended``（把未核退出伪装成正常结束），
-      父保持观察、票据保持占用（树级额度不因未知放空）；
+    - ``CANCELLED`` + 已进入执行但无成果：``failed``（``leaf_workflow_cancelled``，
+      退出已核）——可抢占 step 被取消时 DBOS 先取消并等待 step 任务结束，
+      且取消后拒绝任何后续 step，叶不可能再产出成果；票据可放空；
+    - ``CANCELLED`` + 无任何执行记录（如启动隔离取消、从未执行）→ ``unknown`` +
+      ``exit_verified=False``：执行已结束但成果不可知，**不得**报成 ``ended``
+      （把未核退出伪装成正常结束），父保持观察、票据保持占用（树级额度不因未知放空）；
     - 其余（PENDING/ENQUEUED/DELAYED/SUSPENDED）：非终态，不参与收敛。
     """
 
@@ -2004,7 +2033,9 @@ def _terminal_outcome(
     if state == WorkflowStatusString.CANCELLED.value:
         if executed:
             return NodeOutcome(node_id=node_id, state="failed", error_code="leaf_workflow_error")
-        # 无执行记录不能证明实际退出：报未知（非终态）而非 ended，票据不放空。
+        if started:
+            return NodeOutcome(node_id=node_id, state="failed", error_code="leaf_workflow_cancelled")
+        # 无任何执行记录不能证明实际退出：报未知（非终态）而非 ended，票据不放空。
         return NodeOutcome(
             node_id=node_id,
             state="unknown",
@@ -2026,13 +2057,14 @@ async def verify_leaf_outcome(node_id: str, workflow_id: str) -> dict[str, Any] 
     status = await DBOS.get_workflow_status_async(workflow_id)
     if status is None:
         _fail("unknown_leaf_execution", f"$.children[{node_id}]")
-    executed, step_output = False, None
+    started, executed, step_output = False, False, None
     if status.status in _LEAF_EVIDENCE_STATUSES:
-        executed, step_output = await _leaf_step_evidence(workflow_id)
+        started, executed, step_output = await _leaf_step_evidence(workflow_id)
     outcome = _terminal_outcome(
         node_id,
         state=status.status,
         output=status.output,
+        started=started,
         executed=executed,
         step_output=step_output,
     )
@@ -2791,6 +2823,7 @@ def build_pending_subject_comparison(selection: SubjectSelection) -> SubjectComp
 __all__ = [
     "ACTUAL_INPUT_BIND_STEP_NAME",
     "LEAF_EXECUTE_STEP_NAME",
+    "LEAF_STARTED_STEP_NAME",
     "LEAF_TERMINAL_STEP_NAME",
     "LEAF_TICKET_CLAIM_STEP_NAME",
     "LEAF_TICKET_RELEASE_STEP_NAME",
