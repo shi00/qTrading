@@ -1103,6 +1103,45 @@ class TestBuildCompactionCapabilities:
         assert "unknown compaction mode" in str(excinfo.value)
 
 
+class TestNoToolCapabilityStacks:
+    """LIVE-01：``supports_tools=False`` 时主回合/叶均零函数工具（BRK-02）。"""
+
+    def test_main_turn_without_tools_runs_real_agent(self) -> None:
+        from pydantic_ai import Agent
+        from pydantic_ai.messages import ModelResponse, TextPart
+        from pydantic_ai.models.function import AgentInfo, FunctionModel
+        from pydantic_ai.profiles import ModelProfile
+
+        def respond(_messages: list[Any], _info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart("ok")])
+
+        model = FunctionModel(respond, profile=ModelProfile(supports_tools=False, context_window=32768))
+        capabilities = build_main_turn_capabilities(
+            _snapshot(), scenario_id="agent_research", model=model, supports_tools=False
+        )
+
+        names = [type(capability).__name__ for capability in capabilities]
+        # 讨论模式纯对话降级：工作日志（search/read_work_log）与重置公告均不挂。
+        assert "WorkLog" not in names
+        assert "ResetCompaction" not in names
+        assert "TieredCompaction" not in names
+        # 真实装配并出站一次：若仍注册函数工具，SDK 会抛 ModelFeatureUnsupportedError。
+        agent: Agent[Any, str] = Agent(model, output_type=str, capabilities=list(capabilities), defer_model_check=True)
+        assert agent.run_sync("在吗").output == "ok"
+
+    def test_compaction_without_tools_keeps_only_sliding_window(self) -> None:
+        from pydantic_ai_harness.compaction import SlidingWindowCompaction
+
+        capabilities = build_compaction_capabilities(mode="main_turn", target_tokens=1000, supports_tools=False)
+
+        assert [type(capability).__name__ for capability in capabilities] == [
+            "CompactionThreshold",
+            "ManualInContextCompaction",
+            "SlidingWindowCompaction",
+        ]
+        assert isinstance(capabilities[-1], SlidingWindowCompaction)
+
+
 class TestFileReadKey:
     """ERR-08：``DeduplicateFileReads`` 覆盖全部内置只读业务工具。"""
 

@@ -151,12 +151,19 @@ def _context(
     input_revision: int | None = 2,
     predecessor_artifacts: tuple[tuple[str, str], ...] = (),
     role_key: str = "analyst",
+    capabilities: tuple[str, ...] = (),
 ) -> LeafExecutionContext:
     return LeafExecutionContext(
         execution_id="execution-1",
         round_id="round-1",
         plan_digest="b" * 64,
-        node=PlanNodeSpec(node_id="n1", target="梳理公司业务", role_key=role_key, source_refs=source_refs),
+        node=PlanNodeSpec(
+            node_id="n1",
+            target="梳理公司业务",
+            role_key=role_key,
+            source_refs=source_refs,
+            capabilities=capabilities,
+        ),
         input_digest=input_digest,
         input_revision=input_revision,
         predecessor_artifacts=predecessor_artifacts,
@@ -524,6 +531,49 @@ class TestRunLeafAgentSuccess:
         assert "Skills" not in names
         assert "ToolSearch" not in names
         assert "FileUnderstanding" in names  # 读文件理解不注册函数工具，保留
+
+    async def test_unsupported_tool_calling_profile_registers_no_hidden_function_tools(
+        self, _fake_agent: type[_FakeAgent]
+    ) -> None:
+        """LIVE-01：无工具叶不得挂 PruneToolResults / ToolOutputLimits / CompactOnRequest。"""
+
+        binding = dataclasses.replace(_binding(), profile={"supports_tools": False})
+
+        await run_leaf_agent(_model(), _context(), binding, dao=_Dao())
+
+        names = [type(capability).__name__ for capability in _fake_agent.instances[0].kwargs["capabilities"]]
+        assert "PruneToolResults" not in names
+        assert "ToolOutputLimits" not in names
+        assert "CompactOnRequest" not in names
+        assert "TieredCompaction" not in names
+
+    async def test_unsupported_tool_calling_profile_with_source_refs_fails_zero_outbound(
+        self, _fake_agent: type[_FakeAgent]
+    ) -> None:
+        """LIVE-01：携带资料的无工具叶零外发（叶提示不含资料正文，强跑即盲写幻觉）。"""
+
+        binding = dataclasses.replace(_binding(), profile={"supports_tools": False})
+
+        outcome = await run_leaf_agent(_model(), _context(source_refs=cast(Any, ("src-1",))), binding, dao=_Dao())
+
+        assert outcome.state == "failed"
+        assert outcome.error_code == LEAF_MODEL_FEATURE_UNSUPPORTED
+        assert _fake_agent.instances == []
+
+    async def test_unsupported_tool_calling_profile_with_scoped_read_capability_fails_zero_outbound(
+        self, _fake_agent: type[_FakeAgent]
+    ) -> None:
+        """LIVE-01：节点声明内置只读工具能力但模型无函数工具 → 零外发。"""
+
+        binding = dataclasses.replace(_binding(), profile={"supports_tools": False})
+
+        outcome = await run_leaf_agent(
+            _model(), _context(capabilities=("read_scoped_financials",)), binding, dao=_Dao()
+        )
+
+        assert outcome.state == "failed"
+        assert outcome.error_code == LEAF_MODEL_FEATURE_UNSUPPORTED
+        assert _fake_agent.instances == []
 
     async def test_unsupported_tool_calling_profile_with_mcp_selection_fails_zero_outbound(
         self, _fake_agent: type[_FakeAgent]

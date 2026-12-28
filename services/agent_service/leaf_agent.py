@@ -66,7 +66,11 @@ from core.agent_types import (
     json_doc,
 )
 from core.model_management_types import ModelTurnProtocolError
-from services.agent_service.builtin_read_tools import BuiltinReadScope, build_builtin_read_tools
+from services.agent_service.builtin_read_tools import (
+    BUILTIN_READ_TOOL_NAMES,
+    BuiltinReadScope,
+    build_builtin_read_tools,
+)
 from services.agent_service.capability_wiring import (
     build_leaf_request_capabilities,
     resolve_leaf_thinking_policy,
@@ -1304,6 +1308,18 @@ async def run_leaf_agent(
             context.node.node_id,
         )
         return _failed(context, LEAF_MODEL_FEATURE_UNSUPPORTED)
+    if not supports_tools and (
+        context.node.source_refs or set(context.node.capabilities) & set(BUILTIN_READ_TOOL_NAMES)
+    ):
+        # 无工具叶的用户提示只含节点目标与前置摘要，**不含任何资料正文**：剥掉内置
+        # 只读工具强跑携带资料/要求查数的节点等于让模型盲写幻觉（R21/R24），零外发。
+        logger.warning(
+            "[LeafAgent] node needs scoped reads but model profile lacks function tools, "
+            "zero outbound (execution=%s node=%s)",
+            context.execution_id,
+            context.node.node_id,
+        )
+        return _failed(context, LEAF_MODEL_FEATURE_UNSUPPORTED)
     mcp_tools = tool_runtime.build_tools() if (tool_runtime is not None and supports_tools) else ()
     # A-5c：MCP 工具 >12 时延迟加载超出部分；无频次遥测时按只读优先 + 名称确定性保留。
     mcp_tools, deferred_loading = apply_deferred_tool_loading(mcp_tools) if supports_tools else (mcp_tools, False)
@@ -1327,6 +1343,7 @@ async def run_leaf_agent(
             connection_id=_authorized_connection_id(binding),
         ),
         tool_budget_total=MAX_TOOL_ROUNDS,
+        supports_tools=supports_tools,
     )
     # BUG-01：叶不设 run 级 timeout，时间将尽时的收尾由预算时钟驱动（逐请求判定）。
     capabilities = (
