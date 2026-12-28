@@ -529,6 +529,16 @@ def _build_nav_chart(
             points=strategy_points,
             color=AppColors.PRIMARY,
             stroke_width=2,
+            # flet-charts 1.2：净值曲线下方渐变面积（色值经 AppColors + with_opacity，R23 合规）
+            gradient_area=fch.LineChartGradientArea.WHOLE_CHART,
+            below_line_gradient=ft.LinearGradient(
+                begin=ft.Alignment.TOP_CENTER,
+                end=ft.Alignment.BOTTOM_CENTER,
+                colors=[
+                    ft.Colors.with_opacity(0.22, AppColors.PRIMARY),
+                    ft.Colors.with_opacity(0.0, AppColors.PRIMARY),
+                ],
+            ),
         )
     ]
 
@@ -736,11 +746,20 @@ def _build_ic_chart(
     has_dates = bool(ic_dates)
 
     bars = []
+    # 只给正/负 IC 极值柱直标数值：期数密集时全柱打标会重叠（flet-charts 1.2 BarChartRodLabel）
+    max_ic_idx = max(range(len(ic_series)), key=lambda idx: ic_series[idx]) if ic_series else None
+    min_ic_idx = min(range(len(ic_series)), key=lambda idx: ic_series[idx]) if ic_series else None
+    label_idxs = {idx for idx in (max_ic_idx, min_ic_idx) if idx is not None and ic_series[idx] != 0}
     for i, ic in enumerate(ic_series):
         color = AppColors.SUCCESS if ic > 0 else AppColors.ERROR if ic < 0 else AppColors.TEXT_SECONDARY
-        rod_kwargs = {"from_y": 0, "to_y": float(ic), "color": color, "width": 8}
+        rod_kwargs: dict[str, typing.Any] = {"from_y": 0, "to_y": float(ic), "color": color, "width": 8}
         if has_dates and i < len(ic_dates):
             rod_kwargs["tooltip"] = f"{ic_dates[i]} IC: {ic:.4f}"
+        if i in label_idxs:
+            rod_kwargs["label"] = fch.BarChartRodLabel(
+                text=f"{ic:+.2f}",
+                text_style=ft.TextStyle(size=AppStyles.FONT_SIZE_CAPTION, color=color),
+            )
         bars.append(fch.BarChartGroup(x=i, rods=[fch.BarChartRod(**rod_kwargs)]))
 
     container = ft.Container(

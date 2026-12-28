@@ -711,6 +711,19 @@ class TestBuildNavChart:
         assert isinstance(container, ft.Container)
         assert isinstance(container.content, ft.Text)
 
+    def test_build_nav_chart_uses_gradient_area_under_strategy_line(self) -> None:
+        """flet-charts 1.2：策略净值曲线下方渐变面积（WHOLE_CHART + LinearGradient）。"""
+        with patch("ui.components.backtest.backtest_result_panel.I18n.get") as mock_i18n:
+            mock_i18n.return_value = "mock_text"
+            container = _build_nav_chart((1_000_000.0, 1_010_000.0))
+
+        chart = container.content.controls[1]
+        assert isinstance(chart, fch.LineChart)
+        strategy_data = next(data for data in chart.data_series if data.gradient_area is not None)
+        assert strategy_data.gradient_area == fch.LineChartGradientArea.WHOLE_CHART
+        assert isinstance(strategy_data.below_line_gradient, ft.LinearGradient)
+        assert strategy_data.below_line_gradient.colors[0] != strategy_data.below_line_gradient.colors[1]
+
 
 class TestBuildTradesTable:
     """_build_trades_table 纯函数单测。"""
@@ -1020,6 +1033,17 @@ class TestBuildIcChart:
 
         assert isinstance(container, ft.Container)
         assert isinstance(container.content, ft.Text)
+
+    def test_build_ic_chart_labels_only_extremes(self, sample_result: BacktestResult) -> None:
+        """flet-charts 1.2：只给正/负 IC 极值柱直标数值，避免密集柱标签重叠。"""
+        with patch("ui.components.backtest.backtest_result_panel.I18n.get") as mock_i18n:
+            mock_i18n.return_value = "mock_text"
+            container = _build_ic_chart((0.01, -0.05, 0.03), ("2024-01", "2024-02", "2024-03"))
+
+        chart = container.content
+        assert isinstance(chart, fch.BarChart)
+        labelled = {group.x: group.rods[0].label.text for group in chart.groups if group.rods[0].label is not None}
+        assert labelled == {1: "-0.05", 2: "+0.03"}, "仅负向最小值与正向最大值柱带直标"
 
     def test_build_ic_chart_no_result(self) -> None:
         with patch("ui.components.backtest.backtest_result_panel.I18n.get") as mock_i18n:
