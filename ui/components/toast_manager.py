@@ -13,6 +13,9 @@
 - asyncio 任务生命周期用 ``use_effect(setup, [], cleanup=cleanup)`` 管理
 - R2: ``_run_timer`` 中 ``except asyncio.CancelledError: raise``；
   cleanup 中 ``gather_for_shutdown_cleanup`` 不重新抛出（关机清理语义）
+- D09-12: ``show()`` 可从任意线程调用；无 ``ft.context.page`` 上下文（工作线程 /
+  后台协程）时队列写入经 ``page.run_task`` 封送回事件循环，避免
+  ``ft.Observable`` 通知抛 ``RuntimeError: The context is not associated with any page``
 - ``gather_for_shutdown_cleanup`` 保留（``stop_all`` 优雅停机）
 
 消费方适配:
@@ -223,6 +226,44 @@ def _resolve_icon(toast_type: str) -> str:
 # 以下均为无状态模块级函数：唯一动态依赖经 ``page`` 显式传入，不隐式持有跨调用状态。
 
 
+def _get_page() -> ft.Page | None:
+    """安全获取 ``ft.context.page``；无 page 上下文（工作线程 / 后台协程）时返回 None。"""
+    try:
+        return ft.context.page
+    except RuntimeError:
+        return None
+
+
+def _dispatch_to_page(page: ft.Page, mutation: Callable[[], None]) -> bool:
+    """把 Observable 写入封送回 page 事件循环执行（无 page 上下文时的兜底，D09-12）。
+
+    机理（锁定版本 flet 只读源码）：队列写入 ``state.toasts = ...`` 触发
+    ``Observable._notify`` → 订阅者 ``ObservableSubscription.__on_change`` →
+    ``Component._schedule_update``，后者内部读 ``ft.context.page``；工作线程 /
+    后台协程无该 ContextVar 时抛 ``RuntimeError: The context is not associated with
+    any page``，异常直接冒泡到 ``page.toast.show`` 调用方。
+
+    ``Page.run_task`` 先 ``_context_page.set(page)`` 再 ``asyncio.run_coroutine_threadsafe``
+    （``call_soon_threadsafe`` 复制调用方 context），故投递出的任务内
+    ``ft.context.page`` 可用，写入可安全触发通知。
+
+    Returns:
+        是否成功投递；投递失败（如事件循环已关闭）仅告警并丢弃该 toast，不阻断调用方。
+    """
+
+    async def _runner() -> None:
+        mutation()
+
+    try:
+        page.run_task(_runner)
+    except asyncio.CancelledError:
+        raise  # R2: CancelledError 必须传播
+    except Exception as exc:
+        logger.warning("[ToastManager] Toast dispatch to page failed: %s", DataSanitizer.sanitize_error(exc))
+        return False
+    return True
+
+
 def show(
     page: ft.Page | None,
     message: str,
@@ -233,6 +274,11 @@ def show(
 ) -> None:
     """显示 toast 通知（无状态，显式依赖 page）。
 
+    Note:
+        同步、可从任意线程调用（``page.toast.show`` 是跨线程公开入口）。无 page
+        上下文（工作线程 / 后台协程）时队列写入经 ``page.run_task`` 封送，避免
+        ``ft.Observable`` 通知在 ``ft.context.page`` 缺失时抛 RuntimeError（D09-12）。
+
     Args:
         page: 目标页面（调用方显式传入，不在实例/闭包中持有）
         message: 显示文本
@@ -241,7 +287,6 @@ def show(
         action_text: 操作按钮文本 (P2-10); None 时不显示按钮
         on_action: 操作按钮回调 (P2-10); action_text 非空时必填
     """
-    global _next_id
     if page is None or _is_stopping:
         return
 
@@ -263,25 +308,36 @@ def show(
         # duration 不得低于 10s (对齐本函数默认值), 防止瞬态通知对读屏用户不可达
         duration = max(10, duration)
 
-    # _mutation_lock 保护 id 自增 + 队列读改写原子性（get_global_state 用 _state_lock，异锁嵌套安全）
-    with _mutation_lock:
-        _next_id += 1
-        new_toast = ToastData(
-            id=_next_id,
-            message=message,
-            icon=icon,
-            toast_type=toast_type,
-            duration=duration,
-            action_text=action_text,
-            on_action=on_action,
-        )
-        state = get_global_state()
-        new_list = [*state.toasts, new_toast]
-        # 限制最大数量，移除最旧
-        while len(new_list) > MAX_TOAST_COUNT:
-            new_list.pop(0)
-        # dataclass __setattr__ 触发 _notify → ToastManagerView 重渲染
-        state.toasts = new_list
+    def _enqueue() -> None:
+        """入队：id 自增 + 队列读改写 + 提交快照（须在 page 上下文中执行）。"""
+        global _next_id
+        # _mutation_lock 保护 id 自增 + 队列读改写原子性（get_global_state 用 _state_lock，异锁嵌套安全）。
+        # 锁面只覆盖读改写与写回：读改写与 state.toasts 赋值必须同临界区，拆开会让并发 show/
+        # _remove_toast 的读快照交错覆盖（丢更新 / 复活已移除项）。
+        with _mutation_lock:
+            _next_id += 1
+            new_toast = ToastData(
+                id=_next_id,
+                message=message,
+                icon=icon,
+                toast_type=toast_type,
+                duration=duration,
+                action_text=action_text,
+                on_action=on_action,
+            )
+            state = get_global_state()
+            new_list = [*state.toasts, new_toast]
+            # 限制最大数量，移除最旧
+            while len(new_list) > MAX_TOAST_COUNT:
+                new_list.pop(0)
+            # dataclass __setattr__ 触发 _notify → ToastManagerView 重渲染
+            state.toasts = new_list
+
+    if _get_page() is None:
+        # 无 page 上下文（工作线程 / 后台协程）：直写 Observable 会在 _notify 内抛 RuntimeError
+        _dispatch_to_page(page, _enqueue)
+        return
+    _enqueue()
 
 
 def _remove_toast(toast_id: int) -> None:

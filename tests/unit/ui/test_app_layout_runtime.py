@@ -998,10 +998,18 @@ class TestEgressListenerLifecycle:
         unsub.assert_called_once_with()
 
     def test_listener_registered_once_on_mount_only(self, egress_env) -> None:
-        """dependencies=[]: 重渲染不重复注册 listener (add_listener 恰好一次, 传 notify_egress_count)。"""
-        from ui.egress_status_state import notify_egress_count
+        """dependencies=[]: 重渲染不重复注册 listener, 且回调透传 page 更新计数 (D09-12)。"""
+        from ui.egress_status_state import get_egress_status_state
 
-        egress_env["add_listener"].assert_called_once_with(notify_egress_count)
+        add_listener = egress_env["add_listener"]
+        assert add_listener.call_count == 1, "重渲染不得重复注册 EgressAudit listener"
+        callback = add_listener.call_args.args[0]
+        assert callable(callback), "listener 回调必须可调用"
+
+        # D09-12: 回调以 setup 时捕获的 page 调用 notify_egress_count（EgressAudit.record
+        # 在后台协程线程触发, 无 page 上下文需靠该 page 封送回事件循环）
+        callback(4)
+        assert get_egress_status_state().count == 4
 
     def test_double_unmount_does_not_repeat_unsubscribe(self, egress_env) -> None:
         """重复卸载: 退订句柄仍只调用一次 (cleanup 读后即清空 holder, 不会二次调用)。"""

@@ -55,6 +55,79 @@ pytestmark = pytest.mark.unit
 
 
 # ============================================================================
+# 0. page 上下文测试替身（D09-12: Observable 写入依赖 ft.context.page）
+# ============================================================================
+
+
+def _run_dispatched_inline(handler: Any, *args: Any) -> Any:
+    """测试替身 ``page.run_task``：就地执行封送协程（不模拟事件循环与 page 上下文）。
+
+    仅用于断言「最终入队」的同步语义；loop + page ContextVar 的真实封送语义由
+    ``TestPageContextDispatch`` 的 ``_ContextPage`` 覆盖。
+    """
+    coro = handler(*args)
+    try:
+        coro.send(None)
+    except StopIteration:
+        return MagicMock()
+    coro.close()
+    raise AssertionError("封送协程意外挂起：本模块封送体应同步执行完毕")
+
+
+def _make_page_with_inline_dispatch() -> Any:
+    """构造 ``controls`` 非空且 ``run_task`` 就地执行的 page 替身。"""
+    page = MagicMock()
+    page.controls = [MagicMock()]
+    page.run_task = _run_dispatched_inline
+    return page
+
+
+class _ContextPage:
+    """最小 page 替身：``run_task`` 复刻 flet ``Page.run_task`` 的 context 传播。
+
+    flet 实现（``flet/controls/page.py``）：先 ``_context_page.set(self)``，再
+    ``asyncio.run_coroutine_threadsafe``；后者经 ``call_soon_threadsafe`` 复制调用方
+    context，故投递出的任务内 ``ft.context.page`` 可用。
+    """
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._loop = loop
+        self.controls: list[Any] = [object()]
+        self.scheduled: list[Any] = []
+
+    def run_task(self, handler: Any, *args: Any) -> Any:
+        from flet.controls.context import _context_page
+
+        _context_page.set(cast(Any, self))
+        future = asyncio.run_coroutine_threadsafe(handler(*args), self._loop)
+        self.scheduled.append(future)
+        return future
+
+
+def _probe_page_context_on_notify(state: Any) -> tuple[list[BaseException], Any]:
+    """订阅复刻 ``ObservableSubscription`` 的监听器（回调内取 ``ft.context.page``）。
+
+    锁定版本 ``ObservableSubscription.__on_change`` → ``Component._schedule_update``
+    内部读 ``context.page``，无 page 上下文即抛 RuntimeError；本探针让该失效路径可观测。
+    """
+    errors: list[BaseException] = []
+
+    def _probe(_sender: Any, _field: Any) -> None:
+        try:
+            _ = ft.context.page
+        except RuntimeError as exc:
+            errors.append(exc)
+            raise
+
+    return errors, state.subscribe(_probe)
+
+
+async def _drain(page: _ContextPage) -> None:
+    """等待 page 替身投递的全部封送任务完成。"""
+    await asyncio.gather(*(asyncio.wrap_future(future) for future in page.scheduled))
+
+
+# ============================================================================
 # 1. @ft.component 装饰契约
 # ============================================================================
 
@@ -226,9 +299,7 @@ class TestToastManagerStateless:
     """
 
     def _make_page(self):
-        page = MagicMock()
-        page.controls = [MagicMock()]
-        return page
+        return _make_page_with_inline_dispatch()
 
     def test_instance_holds_no_mutable_state(self):
         """实例不应有 _next_id/_is_stopping/_lock 等可变状态属性 (E15 无状态化)。"""
@@ -381,9 +452,7 @@ class TestShowBehavior:
     """验证 show() 行为契约。"""
 
     def _make_page(self):
-        page = MagicMock()
-        page.controls = [MagicMock()]  # 非空 controls
-        return page
+        return _make_page_with_inline_dispatch()
 
     def test_show_adds_toast_to_state(self):
         """show() 应将 toast 添加到全局 state。"""
@@ -542,6 +611,73 @@ class TestShowBehavior:
 
 
 # ============================================================================
+# 5B. D09-12: 无 page 上下文时 Observable 写入封送回 page 事件循环
+# ============================================================================
+
+
+class TestPageContextDispatch:
+    """D09-12: 工作线程调用 show() 时，队列写入须封送回 page 上下文。
+
+    机理（flet 锁定版本只读源码）：``Observable._notify`` → 订阅者
+    ``ObservableSubscription.__on_change`` → ``Component._schedule_update`` 内读
+    ``ft.context.page``；工作线程 / 后台协程无该 ContextVar 时抛
+    ``RuntimeError: The context is not associated with any page``，异常冒泡到
+    ``page.toast.show`` 调用方。
+    """
+
+    @pytest.mark.asyncio
+    async def test_show_from_worker_thread_does_not_raise_and_enqueues(self) -> None:
+        """工作线程 show()：不抛 RuntimeError，且封送任务内完成入队。"""
+        loop = asyncio.get_running_loop()
+        page = _ContextPage(loop)
+        state = get_global_state()
+        errors, dispose = _probe_page_context_on_notify(state)
+        try:
+            await asyncio.to_thread(ToastManager(page).show, "worker toast")
+            assert errors == []
+            await _drain(page)
+        finally:
+            dispose()
+
+        assert errors == []
+        assert [t.message for t in state.toasts] == ["worker toast"]
+        assert len(page.scheduled) == 1, "无 page 上下文时必须经 page.run_task 封送"
+
+    @pytest.mark.asyncio
+    async def test_show_from_worker_thread_keeps_max_count(self) -> None:
+        """工作线程连续 show()：封送后仍按 MAX_TOAST_COUNT 裁剪最旧 toast。"""
+        loop = asyncio.get_running_loop()
+        page = _ContextPage(loop)
+        manager = ToastManager(page)
+        max_count = ToastManager.MAX_TOAST_COUNT
+        for index in range(max_count + 2):
+            await asyncio.to_thread(manager.show, f"m{index}")
+        await _drain(page)
+
+        state = get_global_state()
+        assert [t.message for t in state.toasts] == [f"m{i}" for i in range(2, max_count + 2)]
+
+    def test_show_in_page_context_writes_immediately(self) -> None:
+        """有 page 上下文（UI 事件 / 组件上下文）时保持既有就地写语义，不走封送。"""
+        from flet.controls.context import _context_page
+
+        page = MagicMock()
+        page.controls = [object()]
+        state = get_global_state()
+        errors, dispose = _probe_page_context_on_notify(state)
+        token = _context_page.set(cast(Any, page))
+        try:
+            ToastManager(page).show("immediate")
+        finally:
+            _context_page.reset(token)
+            dispose()
+
+        assert errors == []
+        assert [t.message for t in state.toasts] == ["immediate"]
+        assert not page.run_task.called, "page 上下文内不得再绕道 page.run_task"
+
+
+# ============================================================================
 # 6. stop_all 优雅停机
 # ============================================================================
 
@@ -550,9 +686,7 @@ class TestStopAll:
     """验证 stop_all 优雅停机契约。"""
 
     def _make_page(self):
-        page = MagicMock()
-        page.controls = [MagicMock()]
-        return page
+        return _make_page_with_inline_dispatch()
 
     @pytest.mark.asyncio
     async def test_stop_all_clears_toasts(self):
@@ -747,9 +881,7 @@ class TestToastManagerRemoveToast:
     """ToastManager._remove_toast 行为测试。"""
 
     def _make_page(self):
-        page = MagicMock()
-        page.controls = [MagicMock()]
-        return page
+        return _make_page_with_inline_dispatch()
 
     def test_remove_toast_removes_specified(self):
         """_remove_toast 从 state 中移除指定 id 的 toast。"""
@@ -1355,8 +1487,7 @@ class TestToastManagerView:
 
     def test_render_multiple_toasts(self):
         """多个 toast 时渲染对应数量的 ToastCard Component。"""
-        page = MagicMock()
-        page.controls = [MagicMock()]
+        page = _make_page_with_inline_dispatch()
         manager = ToastManager(page)
         manager.show("toast 1")
         manager.show("toast 2")
@@ -1373,8 +1504,7 @@ class TestToastManagerView:
 
     def test_on_dismiss_removes_toast(self):
         """_on_dismiss 回调移除指定 toast (state.toasts 减少)。"""
-        page = MagicMock()
-        page.controls = [MagicMock()]
+        page = _make_page_with_inline_dispatch()
         manager = ToastManager(page)
         manager.show("toast 1")
         manager.show("toast 2")
@@ -1416,8 +1546,7 @@ class TestToastCardStableIdentity:
     """
 
     def _show(self, *messages: str) -> ToastManager:
-        page = MagicMock()
-        page.controls = [MagicMock()]
+        page = _make_page_with_inline_dispatch()
         manager = ToastManager(page)
         for message in messages:
             manager.show(message)
@@ -1529,8 +1658,7 @@ class TestR7ResetStateForTest:
     def test_reset_state_for_test_clears_state(self):
         """_reset_state_for_test 清空全局 _state、_next_id、_is_stopping。"""
         # 先创建 state 并设置模块级可变状态
-        page = MagicMock()
-        page.controls = [MagicMock()]
+        page = _make_page_with_inline_dispatch()
         manager = ToastManager(page)
         manager.show("test")
         assert tm_module._state is not None
@@ -1590,9 +1718,7 @@ class TestToastAction:
     """P2-10: show() action_text/on_action 参数与 ToastCard action 按钮行为。"""
 
     def _make_page(self):
-        page = MagicMock()
-        page.controls = [MagicMock()]
-        return page
+        return _make_page_with_inline_dispatch()
 
     def test_show_with_action_text_extends_duration(self):
         """action toast duration 强制 30s (用户需时间点击操作)。"""
