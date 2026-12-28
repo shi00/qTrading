@@ -448,6 +448,8 @@ def _build_table(
         )
     # 1.2 起滚动引擎并入核心 ft.DataTable：scroll/吸顶需有界高度容器；空态用 empty=
     # 保留列结构（不再由外层 Row 承担横向滚动，避免双层滚动叠加）。
+    # 加载中不用「尚无通道」冒充空结果（R21）：empty 文案按 loading 区分。
+    empty_text = I18n.get("agent_comparison_body_loading") if state.loading else I18n.get("agent_comparison_no_lanes")
     return ft.Container(
         height=320,
         content=ft.DataTable(
@@ -455,7 +457,7 @@ def _build_table(
             rows=rows,
             empty=ft.Container(
                 content=ft.Text(
-                    I18n.get("agent_comparison_no_lanes"),
+                    empty_text,
                     size=AppStyles.FONT_SIZE_CAPTION,
                     color=AppColors.TEXT_SECONDARY,
                 ),

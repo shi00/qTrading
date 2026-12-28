@@ -12,7 +12,7 @@
 
 ### 本地环境与锁定版本一致性自检
 
-`pyproject.toml` 的 `==` 精确锁定项（flet 五包 / tushare / akshare / dbos / psycopg / pydantic-ai-slim / pydantic-ai-harness / pypdf / httpx2）升级后，**只改 `pyproject.toml` 不会更新本机 site-packages**；CI 每次从 `requirements*.txt` 全新安装，因此问题只在本地静默发生。版本落后/偏离的现场症状不是一条「版本不对」，而是一批晦涩的 `ImportError: cannot import name 'X'` 与 `TypeError: unexpected keyword argument 'Y'`（新 API 符号在旧版本里根本不存在），极易被误判为代码缺陷。
+`pyproject.toml` 的 `==` 精确锁定项（flet 四包 / tushare / akshare / dbos / psycopg / pydantic-ai-slim / pydantic-ai-harness / pypdf / httpx2）升级后，**只改 `pyproject.toml` 不会更新本机 site-packages**；CI 每次从 `requirements*.txt` 全新安装，因此问题只在本地静默发生。版本落后/偏离的现场症状不是一条「版本不对」，而是一批晦涩的 `ImportError: cannot import name 'X'` 与 `TypeError: unexpected keyword argument 'Y'`（新 API 符号在旧版本里根本不存在），极易被误判为代码缺陷。
 
 自检入口（同一实现 [`scripts/check_env_pins.py`](../../scripts/check_env_pins.py)，只读 `importlib.metadata`，耗时 ≪ 1s）：
 

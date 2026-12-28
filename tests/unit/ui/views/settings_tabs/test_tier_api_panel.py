@@ -30,7 +30,13 @@ import flet as ft
 import pytest
 
 from data.constants import TUSHARE_POINT_TIERS
-from tests.unit.ui.component_renderer import make_component, render_once, run_mount_effects, run_render_effects
+from tests.unit.ui.component_renderer import (
+    make_component,
+    render_once,
+    run_mount_effects,
+    run_render_effects,
+    run_unmount_effects,
+)
 from ui.views.settings_tabs import tier_api_panel as panel_module
 from ui.views.settings_tabs.tier_api_panel import (
     _build_api_description,
@@ -869,6 +875,9 @@ class TestTierApiPanelComponentBody:
         assert second_heights == [300], "lg 断点（≥1200）列表高度应为 300"
         # 尺寸订阅经 use_page_size 的 listener 完成，不再占用 page.on_resize 单槽
         assert len(page._resize_listeners) == 1
+        # 卸载后必须自动退订（use_page_size 内部订阅经 setup 返回值 cleanup）
+        run_unmount_effects(component)
+        assert page._resize_listeners == []
 
 
 # ============================================================================

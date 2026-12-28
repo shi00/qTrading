@@ -729,6 +729,29 @@ class TestCollapseKeepsDraftAndExecution:
         assert len(components) == 2, "宽视口允许第二槽并排"
         assert {control.kwargs["width"] for control in components} == {440}
 
+    def test_resize_into_narrow_breakpoint_collapses_secondary_drawer(self, layout_env) -> None:
+        """F-09/OPT-2：视口跨入 <1600 断点时收起第二槽（use_page_size selector + effect）。"""
+
+        page = layout_env["page"]
+        page.width = 1700
+        _rerender(layout_env)
+        _invoke(_research_button(layout_env).on_click, MagicMock())
+        _rerender(layout_env)
+        _invoke(_workbench_button(layout_env).on_click, MagicMock())
+        _rerender(layout_env)
+
+        def _drawer_count() -> int:
+            return len([c for c in _body_row(layout_env).controls[3:] if type(c).__name__ == "Component"])
+
+        assert _drawer_count() == 2, "宽视口先允许双槽"
+
+        page.emit_resize(1200)
+        _rerender(layout_env)
+        layout_env["component"]._run_render_effects()
+        _rerender(layout_env)
+
+        assert _drawer_count() == 1, "跨入窄断点后第二槽应自动收起"
+
     def test_wide_viewport_single_drawer_uses_wide_tier(self, layout_env) -> None:
         """F-09: 单抽屉 + 宽视口使用 600px 宽幅档位。"""
 

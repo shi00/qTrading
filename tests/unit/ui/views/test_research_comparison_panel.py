@@ -265,6 +265,18 @@ def test_table_mode_empty_lanes_keeps_table_with_empty_slot() -> None:
     assert table.empty.content.value == "agent_comparison_no_lanes"
 
 
+def test_table_mode_loading_uses_loading_text_not_empty_result() -> None:
+    """加载中不得把「未加载」显示为「确无通道」（R21）。"""
+
+    control = _render(_state(view_mode=VIEW_TABLE, lanes=(), loading=True))
+
+    table = [node for node in _walk(control) if isinstance(node, ft.DataTable)][0]
+    assert table.rows == []
+    assert isinstance(table.empty, ft.Container)
+    assert isinstance(table.empty.content, ft.Text)
+    assert table.empty.content.value == "agent_comparison_body_loading"
+
+
 def test_side_by_side_renders_lane_conclusion_and_gaps() -> None:
     control = _render(
         _state(

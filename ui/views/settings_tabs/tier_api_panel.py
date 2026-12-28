@@ -263,8 +263,8 @@ def TierApiPanel(system_vm: SystemViewModel) -> ft.Column:
     selected_tier, set_selected_tier = ft.use_state(current_tier)
     # probe 进度（progress_callback 驱动，running 态动态文本）
     progress, set_progress = ft.use_state(typing.cast(tuple[int, int], (0, 0)))
-    # 响应式宽度（ft.use_page_size 驱动：宽度变化才重渲染；初值取 page 实时宽度）
-    width = ft.use_page_size(lambda size: float(size.width or 0))
+    # 响应式列表高度（ft.use_page_size + 断点 selector：仅档位变化才重渲染，避免逐像素重建）
+    list_height = ft.use_page_size(lambda size: _compute_list_height(float(size.width or 0)))
 
     probe_in_progress = state.probe_in_progress
 
@@ -285,7 +285,6 @@ def TierApiPanel(system_vm: SystemViewModel) -> ft.Column:
     # --- 计算 UI 状态 ---
     progress_text = _compute_progress_text(probe_in_progress, progress, result)
     last_probe_text = _format_last_probe_text(last_probe_time)
-    list_height = _compute_list_height(width)
 
     # --- handlers ---
     def _on_progress(completed: int, total: int) -> None:
