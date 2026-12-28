@@ -720,6 +720,34 @@ class TestBuildChatTurnRequest:
         request.ensure_valid()
 
     @pytest.mark.asyncio
+    async def test_tool_or_output_degrades_when_forcing_unsupported(self):
+        """OPT-06：模型声明不支持强制工具调用时，桥层自解析的 required 降级为不强制。"""
+
+        params = _params(
+            function_tools=[_tool("read_prepared_source")],
+            output_tools=[_tool("submit_research_report")],
+            allow_text_output=False,
+        )
+
+        def _build(reason: str | None) -> Any:
+            return build_chat_turn_request(
+                [ModelRequest(parts=[UserPromptPart(content="wrap up")])],
+                _settings(tool_choice=ToolOrOutput(function_tools=[])),
+                params,
+                tool_schema_version="v1",
+                model_call_id=_MC,
+                forced_tool_choice_unavailable_reason=reason,
+            )
+
+        # 未声明不支持（reason 为 None）→ 仍强制交卷。
+        assert _build(None).tool_choice == "required"
+        # 声明不支持 → 不发 tool_choice（避免长尾端点 400/422），工具集合不变。
+        degraded = _build("model does not support forcing tool use")
+        assert degraded.tool_choice is None
+        assert [tool.name for tool in degraded.tools] == ["submit_research_report"]
+        degraded.ensure_valid()
+
+    @pytest.mark.asyncio
     async def test_tool_or_output_allows_direct_text_uses_auto(self):
         # 允许直接文本输出时，框架语义为 ``('auto', tools)``：不下发 tool_choice（供应商默认 auto）。
         params = _params(
@@ -1491,6 +1519,31 @@ class TestBoundProfile:
         assert model.profile == {}
         assert "supports_tools" not in model.profile
         assert "supports_json_schema_output" not in model.profile
+
+    def test_forced_tool_choice_reason_follows_profile_facts(self):
+        """OPT-06：强制工具调用能否发送只读 profile 事实；未声明按支持（既有行为不变）。"""
+
+        def _model(profile: ModelProfile) -> GatewayModel:
+            return GatewayModel(
+                _FakeExecutor(),
+                _binding(),
+                MagicMock(spec=ExecutionSnapshot),
+                tool_schema_version="v1",
+                call_identity=_CALL_IDENTITY,
+                profile=profile,
+            )
+
+        # 未声明 → 视为支持（不发退让）。
+        assert _model(ModelProfile())._forced_tool_choice_unavailable_reason(None) is None
+        # 明确不支持强制工具调用 → 退让。
+        unsupported = _model(ModelProfile(supports_forced_tool_choice=False))
+        assert unsupported._forced_tool_choice_unavailable_reason(None) == "model does not support forcing tool use"
+        # 仅思考模式下不支持：开思考才退让。
+        thinking_bound = _model(ModelProfile(supports_forced_tool_choice_with_thinking=False))
+        assert thinking_bound._forced_tool_choice_unavailable_reason({"thinking": {"effort": "high"}}) == (
+            "model does not support forcing tool use while thinking is enabled"
+        )
+        assert thinking_bound._forced_tool_choice_unavailable_reason(None) is None
 
 
 class TestSinglePreparation:
