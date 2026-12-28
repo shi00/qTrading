@@ -861,38 +861,69 @@ def AgentDrawersHost(
     # 视口宽度（page.on_resize 驱动；初值从 page.width 读取，<1600 只允许单抽屉）。
     viewport_width, set_viewport_width = ft.use_state(0.0)
     resize_prev_holder: Any = ft.use_ref(None)
+    # D09-11: 接线事实在渲染顶层解析一次，供三处 VM 接线复用（重渲染不再重复推导）。
+    wiring_user_scope = str(getattr(agent_wiring, "user_scope", LOCAL_DESKTOP_USER_SCOPE))
     # F37: 多模型对比接线（独立面板；不改动研究观察层热点文件）
-    comparison_state, comparison_vm = use_viewmodel(
-        factory=lambda: ResearchComparisonViewModel(
-            cast(ComparisonServicePort | None, research_service),
-            user_scope=str(getattr(agent_wiring, "user_scope", LOCAL_DESKTOP_USER_SCOPE)),
+    # D09-11: 私有 VM 按「服务 / 作用域 / 不可用原因」键在 ref 中缓存——键变即销毁旧实例
+    # 重建；卸载经显式 cleanup 销毁当前实例（外部 VM 模式不代管生命周期）。用 ref 缓存
+    # 而非 ``use_viewmodel(factory=...)``，否则接线变化后实例永久停留在首帧依赖上。
+    comparison_service = cast(ComparisonServicePort | None, research_service)
+    comparison_key_ref: Any = ft.use_ref(None)
+    comparison_vm_ref: Any = ft.use_ref(None)
+    cached_comparison_key = comparison_key_ref.current
+    if (
+        cached_comparison_key is None
+        or cached_comparison_key[0] is not comparison_service
+        or cached_comparison_key[1] != wiring_user_scope
+        or cached_comparison_key[2] != research_unavailable_key
+    ):
+        stale_comparison_vm = comparison_vm_ref.current
+        if stale_comparison_vm is not None:
+            stale_comparison_vm.dispose()
+        comparison_vm_ref.current = ResearchComparisonViewModel(
+            comparison_service,
+            user_scope=wiring_user_scope,
             unavailable_reason_key=research_unavailable_key,
         )
-    )
+        comparison_key_ref.current = (comparison_service, wiring_user_scope, research_unavailable_key)
+    resolved_comparison_vm: ResearchComparisonViewModel = comparison_vm_ref.current
+    comparison_state, comparison_vm = use_viewmodel(vm=resolved_comparison_vm)
+
+    def _dispose_comparison_vm() -> None:
+        """卸载销毁私有对比 VM；共享单例不经此处（由各自模块工厂管理生命周期）。"""
+
+        vm = comparison_vm_ref.current
+        comparison_vm_ref.current = None
+        comparison_key_ref.current = None
+        if vm is not None:
+            vm.dispose()
+
+    ft.use_effect(lambda: None, dependencies=[], cleanup=_dispose_comparison_vm)
     # W-18: 研究工作台（非模态四视角；只读投影研究观察快照，不派发研究）
     workbench_state, workbench_vm = use_viewmodel(factory=ResearchWorkbenchViewModel)
     # W-07: 应用级统一决定/授权界面（跨页可达；与观察层共用同一 facade）
-    decision_state, decision_vm = use_viewmodel(
-        factory=lambda: shared_decision_center(
-            cast(DecisionCenterService | None, research_service),
-            user_scope=str(getattr(agent_wiring, "user_scope", LOCAL_DESKTOP_USER_SCOPE)),
-            unavailable_reason_key=research_unavailable_key,
-            revoker=resolve_tool_grant_revoker(agent_wiring),
-            data_consent=getattr(agent_wiring, "data_consent", None),
-        )
+    # D09-11: 会话级共享单例走外部 VM 模式（hook 只订阅不 dispose）；接线变化由
+    # shared_decision_center 自行重建并销毁旧实例，壳层卸载不得销毁共享实例。
+    decision_shared_vm = shared_decision_center(
+        cast(DecisionCenterService | None, research_service),
+        user_scope=wiring_user_scope,
+        unavailable_reason_key=research_unavailable_key,
+        revoker=resolve_tool_grant_revoker(agent_wiring),
+        data_consent=getattr(agent_wiring, "data_consent", None),
     )
+    decision_state, decision_vm = use_viewmodel(vm=decision_shared_vm)
     # W-04: 历史面板（目录/检索/用量/清理确认/停止使用来源；与观察层同一 VM）
     decision_notice: str | None = None
     decision_notice, set_decision_notice = ft.use_state(lambda: decision_notice)
     # R2-I06: 业务对象 → 研究草稿准备（只准备不发送；与观察层共用同一 facade）
+    # D09-11: 同上，会话级共享单例外部 VM 模式消费（hook 只退订，不 dispose 共享实例）。
     business_service, business_unavailable_key = resolve_business_research_service(agent_wiring)
-    business_state, business_vm = use_viewmodel(
-        factory=lambda: shared_business_research(
-            business_service,
-            user_scope=str(getattr(agent_wiring, "user_scope", LOCAL_DESKTOP_USER_SCOPE)),
-            unavailable_reason_key=business_unavailable_key,
-        )
+    business_shared_vm = shared_business_research(
+        business_service,
+        user_scope=wiring_user_scope,
+        unavailable_reason_key=business_unavailable_key,
     )
+    business_state, business_vm = use_viewmodel(vm=business_shared_vm)
 
     def _effective_viewport_width() -> float:
         """当前视口宽度：优先实时 page.width，回退到 on_resize 最近一次上报值。"""
