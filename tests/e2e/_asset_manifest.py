@@ -27,8 +27,10 @@ from typing import Any
 MANIFEST_NAME = "manifest.json"
 MANIFEST_SCHEMA_VERSION = 1
 
-# manifest 覆盖的资产子树（相对 mock_assets 根）
-MANAGED_TREES: tuple[str, ...] = ("canvaskit", "rive")
+# manifest 覆盖的资产子树（相对 mock_assets 根）。
+# rive 子树已在 Flet 1.2 移除：上游改为由应用自身服务器提供 rive_native.js/wasm，
+# 不再从 cdn.jsdelivr.net 拉取（实测 main.dart.js 无该 CDN 外链）。
+MANAGED_TREES: tuple[str, ...] = ("canvaskit",)
 
 _ENGINE_REVISION_PATTERN = re.compile(r"engineRevision[^0-9a-f]{0,8}([0-9a-f]{40})")
 
@@ -108,15 +110,9 @@ def build_manifest(mock_root: Path) -> dict[str, Any]:
                 "origin": "PyPI wheel flet-web 的 flet_web/web/canvaskit（同版预装）",
                 "transform": "逐字节复制，未修改；子目录集合随 engineRevision 变化",
             },
-            {
-                "tree": "rive",
-                "origin": "@rive-app/flutter-native-wasm（运行时 CDN 已缓存副本）",
-                "transform": "逐字节复制，未修改",
-            },
         ],
         "licenses": {
             "canvaskit": "Apache-2.0（Flutter engine / Skia）",
-            "rive": "MIT（@rive-app/flutter-native-wasm）",
         },
         "fonts": {
             "path_glob": "fonts/*.woff2",

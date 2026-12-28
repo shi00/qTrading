@@ -3,7 +3,7 @@
 覆盖:
 - 公开参数签名与 PaginatedTable 一致 (14 个参数, 默认值不变)
 - 纯函数: next_sort_state / _clamp_width / _column_alignments / _total_width
-- 最小渲染结构: DataTable2 关键属性 (expand / 列宽 / sticky header / 行高 / hover 状态色)
+- 最小渲染结构: ft.DataTable 关键属性 (expand / 列宽 / sticky header / 行高 / hover 状态色)
 - 动作列与行 anchor (首列 DataCell 内容) 的迁移契约
 
 有状态 @ft.component 通过 ``tests.unit.ui.component_renderer`` 驱动渲染,
@@ -15,7 +15,6 @@ from unittest.mock import MagicMock
 
 import flet as ft
 import pytest
-from flet_datatable2 import DataTable2
 
 from tests.unit.ui.component_renderer import make_component, render_once, run_mount_effects
 from ui.components.datatable2_table import DataTable2Table as MemoizedDataTable2Table
@@ -62,17 +61,17 @@ def _render_raw(**kwargs) -> ft.Control:
     return render_once(component)
 
 
-def _render(**kwargs) -> DataTable2:
-    """驱动挂载 effects + 渲染一次, 返回 DataTable2 控件。"""
+def _render(**kwargs) -> ft.DataTable:
+    """驱动挂载 effects + 渲染一次, 返回 ft.DataTable 控件。"""
     result = _render_raw(**kwargs)
-    assert isinstance(result, DataTable2)
+    assert isinstance(result, ft.DataTable)
     return result
 
 
-def _header_text(result: DataTable2, index: int) -> ft.Text:
+def _header_text(result: ft.DataTable, index: int) -> ft.Text:
     """取第 index 列表头的排序语义 Text。
 
-    结构: ``DataColumn2.label`` Container → Row[排序区 Container(expand), 拖拽把手]
+    结构: ``ft.DataColumn.label`` Container → Row[排序区 Container(expand), 拖拽把手]
     → 排序区 content (on_sort 非空时为 GestureDetector) → Container → Text
     (排序时外层再包 Row[Text, Icon])。
     """
@@ -93,7 +92,7 @@ def _header_text(result: DataTable2, index: int) -> ft.Text:
     return text
 
 
-def _header_handle(result: DataTable2, index: int) -> ft.GestureDetector:
+def _header_handle(result: ft.DataTable, index: int) -> ft.GestureDetector:
     """取第 index 列表头的 6px 列宽拖拽把手。"""
     label = result.columns[index].label
     assert isinstance(label, ft.Container)
@@ -244,22 +243,24 @@ class TestTotalWidth:
 
 class TestRenderStructure:
     def test_returns_expand_datatable2(self, mock_i18n_state, mock_app_colors_state):
-        """PoC 硬约束 1: DataTable2 必须 expand=True, 否则行完全不构建。"""
+        """有界高度硬约束: ft.DataTable 必须 expand=True, 否则滚动模式下不构建行。"""
         result = _render(rows=[_make_row()], columns=_make_columns())
         assert result.expand is True
 
     def test_table_level_properties(self, mock_i18n_state, mock_app_colors_state):
         result = _render(rows=[_make_row()], columns=_make_columns())
         assert result.fixed_top_rows == 1
-        assert result.min_width == MIN_TABLE_WIDTH  # 列宽和 520 < 800
-        assert result.data_row_height == ROW_HEIGHT
+        assert result.min_content_width == MIN_TABLE_WIDTH  # 列宽和 520 < 800
+        assert result.data_row_min_height == ROW_HEIGHT
+        assert result.data_row_max_height == ROW_HEIGHT
         assert result.heading_row_height == HEADER_HEIGHT
-        assert result.visible_horizontal_scroll_bar is True
+        # 核心 ft.DataTable 用 scroll 开关承载横向滚动 (取代 visible_horizontal_scroll_bar)
+        assert result.scroll == ft.ScrollMode.AUTO
         assert result.heading_row_color == AppColors.TABLE_HEADER_BG
         assert result.data_row_color == {ft.ControlState.HOVERED: AppColors.TABLE_ROW_HOVER}
 
     def test_empty_columns_degrades_to_container(self, mock_i18n_state, mock_app_colors_state):
-        """无列定义时不得渲染 DataTable2 (空列表格会让视图挂载失败, E2E 实证)。"""
+        """无列定义时不得渲染 ft.DataTable (空列表格会让视图挂载失败, E2E 实证)。"""
         result = _render_raw(rows=[], columns=[])
         assert isinstance(result, ft.Container)
         assert result.expand is True
@@ -268,7 +269,7 @@ class TestRenderStructure:
         result = _render(rows=[_make_row()], columns=_make_columns())
         assert len(result.columns) == 4
         assert len(result.rows) == 1
-        assert [c.fixed_width for c in result.columns] == [120, 200, 100, 100]
+        assert [c.width for c in result.columns] == [120, 200, 100, 100]
         assert len(result.rows[0].cells) == 4
         assert result.rows[0].color == {
             ft.ControlState.DEFAULT: AppStyles.data_table_row(0),
@@ -387,7 +388,7 @@ class TestMemoAndFixedColumns:
         component = make_component(DataTable2Table, rows=[_make_row()], columns=_make_columns())
         run_mount_effects(component)
         first = render_once(component)
-        assert isinstance(first, DataTable2)
+        assert isinstance(first, ft.DataTable)
         rows_before = first.rows
 
         handle = _header_handle(first, 0)  # ts_code 默认 120
@@ -398,21 +399,21 @@ class TestMemoAndFixedColumns:
         _trigger_callback(handle.on_horizontal_drag_end, MagicMock())
 
         second = render_once(component)
-        assert isinstance(second, DataTable2)
+        assert isinstance(second, ft.DataTable)
         assert second.rows is rows_before
-        assert second.columns[0].fixed_width == 160
+        assert second.columns[0].width == 160
 
     def test_theme_change_rebuilds_data_rows(self, mock_i18n_state, mock_app_colors_state):
         """theme_name 是 data_rows 的 memo 依赖: 切主题必须重建行 (行底色随主题)。"""
         component = make_component(DataTable2Table, rows=[_make_row()], columns=_make_columns())
         run_mount_effects(component)
         first = render_once(component)
-        assert isinstance(first, DataTable2)
+        assert isinstance(first, ft.DataTable)
         rows_before = first.rows
 
         mock_app_colors_state.theme_name = "light"
         second = render_once(component)
-        assert isinstance(second, DataTable2)
+        assert isinstance(second, ft.DataTable)
         assert second.rows is not rows_before
 
 
@@ -423,7 +424,7 @@ class TestActionColumn:
     def test_appends_action_column_with_callback(self, mock_i18n_state, mock_app_colors_state):
         result = _render(rows=[_make_row()], columns=_make_columns(), on_row_detail=MagicMock())
         assert len(result.columns) == 5
-        assert result.columns[-1].fixed_width == DETAIL_COL_WIDTH
+        assert result.columns[-1].width == DETAIL_COL_WIDTH
         assert len(result.rows[0].cells) == 5
         assert isinstance(result.rows[0].cells[-1].content.content, ft.TextButton)
 
@@ -441,7 +442,7 @@ class TestActionColumn:
             on_row_detail=MagicMock(),
             on_row_research=MagicMock(),
         )
-        assert result.columns[-1].fixed_width == DETAIL_COL_WIDTH * 2
+        assert result.columns[-1].width == DETAIL_COL_WIDTH * 2
 
 
 # --- 5. 行 anchor 落在首列 DataCell 内容 ---
@@ -449,7 +450,7 @@ class TestActionColumn:
 
 class TestRowAnchor:
     def test_row_anchor_wraps_first_cell_content(self, mock_i18n_state, mock_app_colors_state, monkeypatch):
-        """DataRow2 无整行 Control 包裹, 行 anchor 包裹首列 DataCell 内容。"""
+        """ft.DataRow 无整行 Control 包裹, 行 anchor 包裹首列 DataCell 内容。"""
         eid = ("e2e.screener.result_row.600000.SH", AnchorKind.COMPLEX)
 
         def _fake_anchored(_eid, control):
@@ -550,8 +551,8 @@ class TestColumnWidthDrag:
         )
         run_mount_effects(component)
         result = render_once(component)
-        assert isinstance(result, DataTable2)
-        assert result.columns[0].fixed_width == 250
+        assert isinstance(result, ft.DataTable)
+        assert result.columns[0].width == 250
 
         handle = _header_handle(result, 1)  # name 列 (180)
         _trigger_callback(handle.on_horizontal_drag_start, MagicMock())
@@ -563,16 +564,16 @@ class TestColumnWidthDrag:
         on_persist.assert_called_once_with({"ts_code": 250, "name": 220})
 
         result2 = render_once(component)
-        assert isinstance(result2, DataTable2)
-        assert result2.columns[0].fixed_width == 250  # 未拖拽列宽度保留
-        assert result2.columns[1].fixed_width == 220  # 拖拽列提交新宽度
+        assert isinstance(result2, ft.DataTable)
+        assert result2.columns[0].width == 250  # 未拖拽列宽度保留
+        assert result2.columns[1].width == 220  # 拖拽列提交新宽度
 
     def test_drag_update_accumulates_deltas(self, mock_i18n_state, mock_app_colors_state):
         """多次 drag update 在同一镜像上累加 (120 + 50 + 30 = 200)。"""
         component = make_component(DataTable2Table, rows=[_make_row()], columns=_make_columns())
         run_mount_effects(component)
         result = render_once(component)
-        assert isinstance(result, DataTable2)
+        assert isinstance(result, ft.DataTable)
 
         handle = _header_handle(result, 0)  # ts_code 默认 120
         _trigger_callback(handle.on_horizontal_drag_start, MagicMock())
@@ -585,15 +586,15 @@ class TestColumnWidthDrag:
         _trigger_callback(handle.on_horizontal_drag_end, MagicMock())
 
         result2 = render_once(component)
-        assert isinstance(result2, DataTable2)
-        assert result2.columns[0].fixed_width == 200
+        assert isinstance(result2, ft.DataTable)
+        assert result2.columns[0].width == 200
 
     def test_drag_update_clamps_to_max(self, mock_i18n_state, mock_app_colors_state):
         """累加后超出 MAX_COL_WIDTH → clamp 到 600。"""
         component = make_component(DataTable2Table, rows=[_make_row()], columns=_make_columns())
         run_mount_effects(component)
         result = render_once(component)
-        assert isinstance(result, DataTable2)
+        assert isinstance(result, ft.DataTable)
 
         handle = _header_handle(result, 0)
         _trigger_callback(handle.on_horizontal_drag_start, MagicMock())
@@ -603,8 +604,8 @@ class TestColumnWidthDrag:
         _trigger_callback(handle.on_horizontal_drag_end, MagicMock())
 
         result2 = render_once(component)
-        assert isinstance(result2, DataTable2)
-        assert result2.columns[0].fixed_width == MAX_COL_WIDTH
+        assert isinstance(result2, ft.DataTable)
+        assert result2.columns[0].width == MAX_COL_WIDTH
 
     def test_drag_end_persists_final_widths(self, mock_i18n_state, mock_app_colors_state):
         """drag end 经 on_persist_col_widths 上抛最终列宽 (MagicMock 断言调用参数)。"""
@@ -617,7 +618,7 @@ class TestColumnWidthDrag:
         )
         run_mount_effects(component)
         result = render_once(component)
-        assert isinstance(result, DataTable2)
+        assert isinstance(result, ft.DataTable)
 
         handle = _header_handle(result, 0)
         _trigger_callback(handle.on_horizontal_drag_start, MagicMock())
@@ -734,14 +735,14 @@ class TestLoadWidthFallback:
             col_widths_key="k",
             on_load_col_widths=lambda: {"ts_code": "not-a-number"},
         )
-        assert result.columns[0].fixed_width == 120
+        assert result.columns[0].width == 120
 
     def test_loader_exception_falls_back_to_defaults(self, mock_i18n_state, mock_app_colors_state):
         def _boom() -> dict[str, int] | None:
             raise RuntimeError("column store unavailable")
 
         result = _render(rows=[_make_row()], columns=_make_columns(), col_widths_key="k", on_load_col_widths=_boom)
-        assert result.columns[0].fixed_width == 120
+        assert result.columns[0].width == 120
 
 
 class TestSizeInvariants:

@@ -8,7 +8,7 @@ Checks:
    版本字面量表格行（精确 / 通配均禁止；ADR-0017 Errata 2026-11-24）。
 5. No empty markdown links ]() in README.md
 6. CLAUDE.md reference-style pointers (见 `xxx.py`) target existing files
-7. Flet 五包（flet / flet-desktop / flet-charts / flet-code-editor / flet-datatable2）
+7. Flet 四包（flet / flet-desktop / flet-charts / flet-code-editor）
    版本一致性；并校验 dev 依赖 ``flet-mcp==X`` 与 flet 主包同版本（api.json 按版本生成，
    须锁步对齐，CLAUDE.md §1.10）
 8. Sidecar 版本一致性：Cargo.toml [package].version / pyproject.toml [tool.qtrading.sidecar] /
@@ -289,22 +289,23 @@ def check_claude_references() -> list[str]:
 
 
 def check_flet_version_consistency() -> list[str]:
-    """Check 7: Flet 五包版本一致 + flet-mcp 与 flet 主包锁步对齐。
+    """Check 7: Flet 四包版本一致 + flet-mcp 与 flet 主包锁步对齐。
 
-    pyproject.toml [project.dependencies] 中五包格式为 "flet==X.Y.Z" 等（行尾允许注释）。
-    五包必须锁定同一版本（flet-charts 自 V1 拆包、flet-code-editor 为编辑器控件包、
-    flet-datatable2 为虚拟化表格包，均须与 flet 主包同步升级）。
+    pyproject.toml [project.dependencies] 中四包格式为 "flet==X.Y.Z" 等（行尾允许注释）。
+    四包必须锁定同一版本（flet-charts 自 V1 拆包、flet-code-editor 为编辑器控件包，
+    均须与 flet 主包同步升级）。flet-datatable2 自 Flet 1.2 起弃用并已移除
+    （滚动表格引擎并入核心 ``ft.DataTable``）。
     另校验 [project.optional-dependencies].dev 中的 ``flet-mcp==X``：flet-mcp 的 api.json
     按 flet 版本生成，版本不一致时 ``get_api`` 结论不具权威性（CLAUDE.md §1.10）。
     """
     errors: list[str] = []
-    packages = ("flet", "flet-desktop", "flet-charts", "flet-code-editor", "flet-datatable2")
+    packages = ("flet", "flet-desktop", "flet-charts", "flet-code-editor")
     with open(PYPROJECT_PATH, "rb") as f:
         cfg = tomllib.load(f)
     deps = cfg.get("project", {}).get("dependencies", [])
     versions: dict[str, str] = {}
     for entry in deps:
-        # 行尾注释（如 "flet-datatable2==1.1.4",  # ...）不参与版本串匹配
+        # 行尾注释（如 "flet-charts==X.Y.Z",  # ...）不参与版本串匹配
         spec = str(entry).split("#", 1)[0].strip()
         for pkg in packages:
             m = re.match(rf"^{re.escape(pkg)}==(\S+)$", spec)

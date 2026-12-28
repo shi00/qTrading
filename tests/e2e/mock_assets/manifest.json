@@ -1,23 +1,17 @@
 {
   "schema_version": 1,
-  "flet_web_version": "1.1.4",
-  "engine_revision": "89c39edfdfae2949f6806e4a315c0c08522238b7",
+  "flet_web_version": "1.2.2",
+  "engine_revision": "9cd60c2018612c4602571f959abc20236181c996",
   "generated_by": "python -m tests.e2e._asset_manifest",
   "sources": [
     {
       "tree": "canvaskit",
       "origin": "PyPI wheel flet-web 的 flet_web/web/canvaskit（同版预装）",
       "transform": "逐字节复制，未修改；子目录集合随 engineRevision 变化"
-    },
-    {
-      "tree": "rive",
-      "origin": "@rive-app/flutter-native-wasm（运行时 CDN 已缓存副本）",
-      "transform": "逐字节复制，未修改"
     }
   ],
   "licenses": {
-    "canvaskit": "Apache-2.0（Flutter engine / Skia）",
-    "rive": "MIT（@rive-app/flutter-native-wasm）"
+    "canvaskit": "Apache-2.0（Flutter engine / Skia）"
   },
   "fonts": {
     "path_glob": "fonts/*.woff2",
@@ -26,113 +20,93 @@
   "assets": [
     {
       "path": "canvaskit/canvaskit.js",
-      "sha256": "bb559f6080c7d312ac2a912b4abec9f68ff3d3022d4a603c7796b9b31460642b",
-      "size": 86987
+      "sha256": "4719b51c8e2a4e2371c3b35286db039efdf76dcf7459fb810bf5fccaa22ee36c",
+      "size": 87031
     },
     {
       "path": "canvaskit/canvaskit.js.symbols",
-      "sha256": "384f80b392972c83fd4f262527e3d06215a297d33ed59732c726721e9d9311bd",
-      "size": 1356926
+      "sha256": "d92e5bc59f105c86e22bdfded2a5382ee57429c86baa844d276bf6556afef722",
+      "size": 1363368
     },
     {
       "path": "canvaskit/canvaskit.wasm",
-      "sha256": "fbed517a43e82452404446683f00f2e876d835aed84410695759e67b6bb01cd3",
-      "size": 7284602
+      "sha256": "f3c2ff164f324217ebe1d84900110e425c0195fc63f34e8b58de842a047e0c1c",
+      "size": 7315452
     },
     {
       "path": "canvaskit/chromium/canvaskit.js",
-      "sha256": "6018b12bd8ed37e6952eee72d59c1cf7ad707ccdb74a0a45190010f77edd9068",
-      "size": 86226
+      "sha256": "b836e30a284ba783ffc91cc6adbedaa54efe95d1816e42781bb7234a7f0d3160",
+      "size": 86270
     },
     {
       "path": "canvaskit/chromium/canvaskit.js.symbols",
-      "sha256": "31c86fac6042dd8b756150832c1d15495d0d07742e2718f75dbdde5a5a91455e",
-      "size": 1235870
+      "sha256": "9673748931b829c2aa06964e578a2db47263579ab156b32670fb08f83ae6f372",
+      "size": 1242746
     },
     {
       "path": "canvaskit/chromium/canvaskit.wasm",
-      "sha256": "ae8ff1d858140f7b1300ced3fa89fb8c9dce0a400a0f4f1e11f6dcfb3315fdcf",
-      "size": 5428806
+      "sha256": "e269e717aad848981ed07db8573b4f7923ccd557d2e696f2944f541f4ff3df9f",
+      "size": 5463539
     },
     {
       "path": "canvaskit/skwasm.js",
-      "sha256": "71d7d3e34bf71b52bdba3b588b103bba8148ba28de5754083e01b3398e7a6e1c",
-      "size": 63537
+      "sha256": "02e82120e4ebcc4517d6592ce23c3923380937ce63d00c7fd08c4db7ead30643",
+      "size": 63987
     },
     {
       "path": "canvaskit/skwasm.js.symbols",
-      "sha256": "9137f1a3ae744dea575043abfc6e063a047e910e6dab1ee53e496c975d1c033e",
-      "size": 1540006
+      "sha256": "d54fc40630a92e8f06a42784e8ae8a231f52390bf6083e1daa2853626586192a",
+      "size": 1550388
     },
     {
       "path": "canvaskit/skwasm.wasm",
-      "sha256": "e540fd5e8303b7b68ec2718cb49e9c421f8ade3075b15e02a7059a62654df9a1",
-      "size": 3593715
+      "sha256": "eee8d9962314004a929380cfcc44ccdec7319710647529265fb9abd3a05cc2a7",
+      "size": 3612593
     },
     {
       "path": "canvaskit/skwasm_heavy.js",
-      "sha256": "cec554b46ddcf4c0e63d799e0556d546f42d2c3f69316fb4f67ed776f6104558",
-      "size": 63650
+      "sha256": "545e678be9cdb965395a9c24593d72cfe88f90759d53b3509c4f8b1df03acb15",
+      "size": 64100
     },
     {
       "path": "canvaskit/skwasm_heavy.js.symbols",
-      "sha256": "b6b79ed497e11d4cd13cc46724f9e289eacc744d2d185e31c72d595cdf62772b",
-      "size": 1672152
+      "sha256": "c4ab331060550d2f7bc9228c3c9983fece3b48d805ba7b8d65fa0f824d64efd3",
+      "size": 1682276
     },
     {
       "path": "canvaskit/skwasm_heavy.wasm",
-      "sha256": "565f5cc1cca6ab120f11934b105f01fec4b58b480c82e0889dca93af8e6f8635",
-      "size": 5216217
+      "sha256": "7f038b46cf04e0237a80a506cfab62af7195d487a4a00949c99274737a88373b",
+      "size": 5232730
     },
     {
       "path": "canvaskit/webparagraph/canvaskit.js",
-      "sha256": "3110e3e4d9b7b5657d336f253aaca8acca5777cde9319fb69ac302d6ff5a8b23",
+      "sha256": "6a95972eb213d410941a4b092715cab960b2572e46ca9459af6ead7dd5cac073",
       "size": 76114
     },
     {
       "path": "canvaskit/webparagraph/canvaskit.js.symbols",
-      "sha256": "44d6c47919106235cf32252252490cdf798d907ee874ba343ab53dc94bc2a9dc",
-      "size": 963641
+      "sha256": "f4a7075d029e64cbec18b97af282636cd05b60ca23f2544c245598aa22a355e4",
+      "size": 967481
     },
     {
       "path": "canvaskit/webparagraph/canvaskit.wasm",
-      "sha256": "0ce1b05082efdc8529550e8a01f6ff0593972d55525035010e26f5600aa9f254",
-      "size": 3729129
+      "sha256": "01f0337c620a2afe20b92578ab5ec8db8e5bb6eccdef751d30bac9d1d683988e",
+      "size": 3753480
     },
     {
       "path": "canvaskit/wimp.js",
-      "sha256": "8fd8a47480c6eb0a374d159912d0b3fb15661b41f5c113ecdd39c2f01f2bee46",
-      "size": 59127
+      "sha256": "7a8fd95fc849389c510bcb142331a5a9d7890fa0f5881401dbb32a52a63bd2f4",
+      "size": 59634
     },
     {
       "path": "canvaskit/wimp.js.symbols",
-      "sha256": "b4907ebd33131302a8cd99f7c55f52357bdfde04f421b605a616ba8764ae1de4",
-      "size": 1813030
+      "sha256": "b4e6b5e59310f865ab097071de91a01f17447704d29b83ce8618d6bf0fa70118",
+      "size": 1810678
     },
     {
       "path": "canvaskit/wimp.wasm",
-      "sha256": "e924eaafd801d41e017d178f3fd5cf8a417f641fe35c9ed34a4e1d7582283e0c",
-      "size": 3581677
-    },
-    {
-      "path": "rive/wasm/rive_native.js",
-      "sha256": "441ae23914d1c81e7bd0929b9d3c40efe2d14702411c7fd22fa2322b47d49fa3",
-      "size": 219458
-    },
-    {
-      "path": "rive/wasm/rive_native.wasm",
-      "sha256": "22fa34a1a9f4d28b12489618f5daa93cefd03241303cc7ce2c726add2f5b9672",
-      "size": 2739767
-    },
-    {
-      "path": "rive/wasm_compatibility/rive_native.js",
-      "sha256": "83027b624c0961196892ea24a23feb615e7668a425067b915e31705a9ba2078e",
-      "size": 224756
-    },
-    {
-      "path": "rive/wasm_compatibility/rive_native.wasm",
-      "sha256": "a62f6b7e76501bd1ef3db7268c99483f05c635d22b77cbeff9597ae739d6cb44",
-      "size": 2622648
+      "sha256": "ff8c68c4930436f8b0e9e18d75e8dd643c4f0c6fc26acb52de6ed7196b05d113",
+      "size": 3605233
     }
   ]
 }

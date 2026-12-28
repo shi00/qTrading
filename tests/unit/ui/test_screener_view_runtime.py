@@ -71,7 +71,7 @@ def _read_source() -> str:
     return Path(mod.__file__).read_text(encoding="utf-8")
 
 
-def _make_event(value: Any = None, selected: list | None = None) -> MagicMock:
+def _make_event(value: Any = None, selected: set[str] | None = None) -> MagicMock:
     """构造 ft.ControlEvent mock, 支持 value 和 selected 属性."""
     e = MagicMock()
     e.control.value = value
@@ -1578,7 +1578,7 @@ class TestOnModeChange:
         page.run_task.reset_mock()
 
         segs = _get_segmented_buttons(env)
-        _invoke(segs[0].on_change, _make_event(selected=["HISTORY"]))
+        _invoke(segs[0].on_change, _make_event(selected={"HISTORY"}))
 
         assert "switch_to_history" in fake_vm.method_calls
         # 三次独立 run_task: _load_strategy_stats, _load_ai_attribution, _load_history_tree(False)
@@ -1604,7 +1604,7 @@ class TestOnModeChange:
 
         page.run_task.reset_mock()
         segs = _get_segmented_buttons(env)
-        _invoke(segs[0].on_change, _make_event(selected=["REALTIME"]))
+        _invoke(segs[0].on_change, _make_event(selected={"REALTIME"}))
 
         assert "switch_to_realtime" in fake_vm.method_calls
 
@@ -1617,17 +1617,17 @@ class TestOnModeChange:
 
         # 当前 mode=REALTIME (默认)
         segs = _get_segmented_buttons(env)
-        _invoke(segs[0].on_change, _make_event(selected=["REALTIME"]))
+        _invoke(segs[0].on_change, _make_event(selected={"REALTIME"}))
 
         assert "switch_to_history" not in fake_vm.method_calls
         assert "switch_to_realtime" not in fake_vm.method_calls
 
     def test_empty_selected_early_return(self, screener_view_env) -> None:
-        """selected=[] → 早返回."""
+        """selected=set() → 早返回."""
         env = screener_view_env
         fake_vm = env["fake_vm"]
         segs = _get_segmented_buttons(env)
-        _invoke(segs[0].on_change, _make_event(selected=[]))
+        _invoke(segs[0].on_change, _make_event(selected=set()))
 
         assert "switch_to_history" not in fake_vm.method_calls
 
@@ -1958,7 +1958,7 @@ class TestLoadHistoryTree:
         # state.mode 默认 REALTIME, 直接切换
         page.run_task.reset_mock()
         segs = _get_segmented_buttons(env)
-        _invoke(segs[0].on_change, _make_event(selected=["HISTORY"]))
+        _invoke(segs[0].on_change, _make_event(selected={"HISTORY"}))
 
         handler, args, _ = _await_run_task_handler(page)
         asyncio.run(handler(*args))
@@ -1977,7 +1977,7 @@ class TestLoadHistoryTree:
         # 从 REALTIME 切换到 HISTORY 触发 _load_history_tree
         segs = _get_segmented_buttons(env)
         page.run_task.reset_mock()
-        _invoke(segs[0].on_change, _make_event(selected=["HISTORY"]))
+        _invoke(segs[0].on_change, _make_event(selected={"HISTORY"}))
 
         handler, args, _ = _await_run_task_handler(page)
         asyncio.run(handler(*args))
@@ -1998,7 +1998,7 @@ class TestLoadHistoryTree:
         segs = _get_segmented_buttons(env)
         page.run_task.reset_mock()
         page.toast.show.reset_mock()
-        _invoke(segs[0].on_change, _make_event(selected=["HISTORY"]))
+        _invoke(segs[0].on_change, _make_event(selected={"HISTORY"}))
 
         handler, args, _ = _await_run_task_handler(page)
         asyncio.run(handler(*args))
@@ -2018,7 +2018,7 @@ class TestLoadHistoryTree:
 
         segs = _get_segmented_buttons(env)
         page.run_task.reset_mock()
-        _invoke(segs[0].on_change, _make_event(selected=["HISTORY"]))
+        _invoke(segs[0].on_change, _make_event(selected={"HISTORY"}))
 
         handler, args, _ = _await_run_task_handler(page)
         with pytest.raises(asyncio.CancelledError) as exc_info:
@@ -2050,7 +2050,7 @@ class TestLoadHistoryForDate:
         # 从 REALTIME 切换到 HISTORY 触发 _load_history_tree
         page.run_task.reset_mock()
         segs = _get_segmented_buttons(env)
-        _invoke(segs[0].on_change, _make_event(selected=["HISTORY"]))
+        _invoke(segs[0].on_change, _make_event(selected={"HISTORY"}))
 
         tree_handler, tree_args, _ = _await_run_task_handler(page)
         asyncio.run(tree_handler(*tree_args))
@@ -2101,7 +2101,7 @@ class TestLoadHistoryForDate:
 
         segs = _get_segmented_buttons(env)
         page.run_task.reset_mock()
-        _invoke(segs[0].on_change, _make_event(selected=["HISTORY"]))
+        _invoke(segs[0].on_change, _make_event(selected={"HISTORY"}))
 
         tree_handler, tree_args, _ = _await_run_task_handler(page)
         asyncio.run(tree_handler(*tree_args))
@@ -2143,7 +2143,7 @@ class TestLoadHistoryForDate:
 
         segs = _get_segmented_buttons(env)
         page.run_task.reset_mock()
-        _invoke(segs[0].on_change, _make_event(selected=["HISTORY"]))
+        _invoke(segs[0].on_change, _make_event(selected={"HISTORY"}))
 
         tree_handler, tree_args, _ = _await_run_task_handler(page)
         asyncio.run(tree_handler(*tree_args))
@@ -2179,7 +2179,7 @@ class TestLoadHistoryForDate:
 
         segs = _get_segmented_buttons(env)
         page.run_task.reset_mock()
-        _invoke(segs[0].on_change, _make_event(selected=["HISTORY"]))
+        _invoke(segs[0].on_change, _make_event(selected={"HISTORY"}))
 
         tree_handler, tree_args, _ = _await_run_task_handler(page)
         asyncio.run(tree_handler(*tree_args))
@@ -3887,7 +3887,7 @@ class TestScreenerViewSectionRendering:
         assert any("screener_section_recommended" in t for t in titles)
         assert any("screener_section_failed" in t for t in titles)
         switcher = self._section_switcher(env)
-        assert switcher.selected == ["recommended"], "默认活动分组应为「推荐」页签"
+        assert switcher.selected == {"recommended"}, "默认活动分组应为「推荐」页签"
         tables = env["captured_callbacks"].get("tables", [])
         assert len(tables) == 1, f"页签一次只渲染活动分组一张表, 实际 {len(tables)}"
 

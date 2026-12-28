@@ -18,7 +18,7 @@ import typing
 from collections.abc import Iterator
 from contextlib import asynccontextmanager
 from datetime import date, timedelta
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from unittest.mock import MagicMock
 from urllib.parse import unquote_plus, urlparse
 
@@ -536,7 +536,7 @@ async def _setup_canvaskit_intercept(page) -> None:
     In CI and sometimes local environments, gstatic.com can be extremely slow or timeout,
     causing the entire Playwright test to fail with a TimeoutError waiting for the page to load.
     To fix this, we intercept canvaskit requests and serve them from local mock_assets.
-    Other external requests (icons, rive, etc.) are aborted to force offline mode.
+    Other external requests (icons, etc.) are aborted to force offline mode.
     NOTE: canvaskit 版本由 Flutter engineRevision 决定（见 flutter_bootstrap.js 的 buildConfig）。
     升级 flet 时若 engineRevision 变化，必须同步更新 mock_assets/canvaskit/ 下的文件，
     可从 site-packages/flet_web/web/canvaskit/ 复制对应版本。
@@ -601,38 +601,6 @@ async def _setup_canvaskit_intercept(page) -> None:
                     )
                     return
                 logger.warning("[E2E Intercept] ck not cached, abort: %s (rel=%s)", url, rel_path)
-                await route.abort()
-                return
-            # rive-native-wasm
-            if "@rive-app/flutter-native-wasm" in url:
-                parts = PurePosixPath(path).parts
-                if any(p in (".", "..") or "\\" in p for p in parts):
-                    logger.warning("[E2E Intercept] rive path traversal, abort: %s", url)
-                    await route.abort()
-                    return
-                rive_subdir_markers = frozenset({"wasm", "wasm_compatibility"})
-                rel_parts: list[str] = []
-                for i, p in enumerate(parts):
-                    if p in rive_subdir_markers:
-                        rel_parts = list(parts[i:])
-                        break
-                if not rel_parts:
-                    logger.warning("[E2E Intercept] rive no subdir marker, abort: %s", url)
-                    await route.abort()
-                    return
-                rive_rel = "/".join(rel_parts)
-                local_path = Path(__file__).resolve().parent / "mock_assets" / "rive" / rive_rel
-                if local_path.exists():
-                    content_type = "application/wasm" if rive_rel.endswith(".wasm") else "application/javascript"
-                    logger.info("[E2E Intercept] fulfill rive %s from %s", rive_rel, url)
-                    await route.fulfill(
-                        status=200,
-                        content_type=content_type,
-                        path=str(local_path),
-                        headers=_CORS_CORP_HEADERS,
-                    )
-                    return
-                logger.warning("[E2E Intercept] rive not cached, abort: %s (rel=%s)", url, rive_rel)
                 await route.abort()
                 return
             # 字体（CodeQL 修复：用 is_font_cdn_url 精确匹配 host 而非子串）

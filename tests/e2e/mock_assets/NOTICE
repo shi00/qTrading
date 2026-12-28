@@ -5,8 +5,10 @@ E2E mock 资产来源记录（NOTICE）
 
 同步方式：
   canvaskit/  从同版本 flet-web wheel 的 flet_web/web/canvaskit 逐字节复制
-  rive/       从 @rive-app/flutter-native-wasm 已缓存副本逐字节复制
   fonts/      由 scripts/sync_e2e_fonts.py 按 main.dart.js 所需分片从 fonts.gstatic.com 同步
+
+（Flet 1.2 起上游 Rive 引擎改由应用自身服务器提供，不再从 cdn.jsdelivr.net 拉取，
+ 故本目录的 rive/ 子树已移除，E2E 也不再拦截该 CDN。）
 
 版本约束：
   canvaskit 二进制与 Flutter engineRevision 绑定，engineRevision 变化即不兼容。
