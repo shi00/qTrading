@@ -80,7 +80,7 @@ from services.agent_service.capability_wiring import (
     resolve_prompt_cache_settings,
 )
 from services.agent_service.skills import ManagedSkillStore, SkillManifest, SkillVersionRef
-from services.agent_service.guardrail_wiring import build_leaf_guardrails
+from services.agent_service.guardrail_wiring import build_artifact_scanner, build_leaf_guardrails
 from services.agent_service.leaf_output import LeafResearchReport, build_leaf_output_type, goal_coverage_for
 from services.agent_service.leaf_runtime import (
     AGENT_RESEARCH_SCENARIO_ID,
@@ -520,21 +520,39 @@ def _materialize_skill_session(store: ManagedSkillStore, refs: Sequence[SkillVer
     names = [manifest.name for _, manifest in verified]
     if len(set(names)) != len(names):
         raise ValueError("frozen skills contain duplicate names")
+    # OPT-03a：第三方导入的 ``SKILL.md`` 属不可信文本。原生 ``Skills(scanner=...)``
+    # 命中威胁时只发 ``UserWarning`` 并**静默剔除**该技能，这会违背本项目「受理
+    # manifest 冻结的技能缺任一即零外发失败」契约，故先逐份显式扫描，命中即
+    # fail-closed（上层映射 ``LEAF_SKILL_UNAVAILABLE``），绝不静默少挂一个技能。
+    scanner = build_artifact_scanner()
+    for directory, manifest in verified:
+        scan = scanner.scan((directory / "SKILL.md").read_text(encoding="utf-8"), source=manifest.name)
+        if scan.findings:
+            raise ValueError(f"frozen skill flagged by artifact scanner: {manifest.name}")
     view_root = Path(tempfile.mkdtemp(prefix="qtrading-skill-view-"))
     try:
         for directory, manifest in verified:
             target = view_root / manifest.name
             target.mkdir()
             shutil.copyfile(directory / "SKILL.md", target / "SKILL.md")
-        from pydantic_ai.workspaces import LocalWorkspaceBackend, WindowsWorkspaceBackend
+        from pydantic_ai.workspaces import (
+            AuthorityWorkspace,
+            LocalWorkspaceBackend,
+            WindowsWorkspaceBackend,
+            Workspace,
+        )
         from pydantic_ai_harness.skills import Skills
 
         # 原生 LocalWorkspaceBackend 在 POSIX 才允许；Windows 桌面使用官方 Windows 实现。
-        workspace = WindowsWorkspaceBackend(view_root) if sys.platform == "win32" else LocalWorkspaceBackend(view_root)
+        backend = WindowsWorkspaceBackend(view_root) if sys.platform == "win32" else LocalWorkspaceBackend(view_root)
+        # OPT-03a：第三方技能目录标为 ``'user'`` 权威——框架把技能目录与正文包进
+        # ``<pyai:data>`` 数据帧发送（``load_skill`` 正文只做用户文件归属的数据块），
+        # 绝不冒充系统/操作者指令（F12 协议级闭环）。
         capability = Skills(
             ".",
             include=set(names),
-            workspace=workspace,
+            workspace=AuthorityWorkspace(Workspace(backend), authority="user"),
+            scanner=scanner,
             missing_directories="error",
             duplicate_names="error",
             unknown_names="error",
