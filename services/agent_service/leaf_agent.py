@@ -42,8 +42,10 @@ from pydantic_ai.exceptions import (
     IncompleteToolCall,
     ModelFeatureUnsupportedError,
     ModelRequestRejectedError,
+    OutputRetriesExceeded,
     OutputTokenLimitExceeded,
     RunTimedOut,
+    ToolRetriesExceeded,
 )
 from pydantic_ai.messages import ModelResponse
 from pydantic_ai.settings import ModelSettings
@@ -200,6 +202,11 @@ LEAF_MODEL_FEATURE_UNSUPPORTED: Final[str] = "leaf_model_feature_unsupported"
 #: 提供方确定内容拒绝（完成的模型回合，Executor 已 halt 且保住用量）：与协议 /
 #: 普通模型失败分类不同，不保存成果；拒绝原文不进入终态 / 日志（R9/R21）。
 LEAF_MODEL_REFUSED: Final[str] = "leaf_model_refused"
+#: 工具调用重试耗尽（模型反复传错参 / 调不存在或不可用工具）：与输出校验重试区分，
+#: UI 据此引导检查工具参数或换工具能力更强的模型。
+LEAF_TOOL_RETRIES_EXCEEDED: Final[str] = "leaf_tool_retries_exceeded"
+#: 输出重试耗尽（成果未过结构 / 引用校验）：引导检查资料完整度或换更强推理模型。
+LEAF_OUTPUT_RETRIES_EXCEEDED: Final[str] = "leaf_output_retries_exceeded"
 #: 预算将尽由 ``WrapUpAtLimits`` 收尾（成果可保存但**未完成**：partial + 缺口，
 #: 不伪造成 complete，R21）。
 LEAF_WRAPPED_UP_BY_LIMIT: Final[str] = "leaf_wrapped_up_by_limit"
@@ -1608,6 +1615,29 @@ async def run_leaf_agent(
             context.node.node_id,
         )
         return _failed(context, code)
+    except ToolRetriesExceeded as e:
+        # R9：``last_cause='unknown_tool'`` 时 ``e.tool_name`` 是模型编造的不可信文本，
+        # 日志只记原因与重试上限，不落臆造工具名（只记固定占位）。
+        tool_label = "<model-invented>" if e.last_cause == "unknown_tool" else e.tool_name
+        logger.warning(
+            "[LeafAgent] tool retries exhausted (cause=%s tool=%s max_retries=%s execution=%s node=%s)",
+            e.last_cause,
+            tool_label,
+            e.max_retries,
+            context.execution_id,
+            context.node.node_id,
+        )
+        return _failed(context, LEAF_TOOL_RETRIES_EXCEEDED)
+    except OutputRetriesExceeded as e:
+        # 输出重试耗尽（成果未过结构 / 引用校验）：与工具重试分开，UI 指引不同。
+        logger.warning(
+            "[LeafAgent] output retries exhausted (cause=%s max_retries=%s execution=%s node=%s)",
+            e.last_cause,
+            e.max_retries,
+            context.execution_id,
+            context.node.node_id,
+        )
+        return _failed(context, LEAF_OUTPUT_RETRIES_EXCEEDED)
     except UnexpectedModelBehavior as e:
         logger.warning(
             "[LeafAgent] leaf model turn failed: %s (execution=%s node=%s)",

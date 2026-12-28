@@ -74,6 +74,7 @@ from services.agent_service.leaf_agent import (
     LEAF_MODEL_REFUSED,
     LEAF_MODEL_REQUEST_REJECTED,
     LEAF_MODEL_TRUNCATED,
+    LEAF_OUTPUT_RETRIES_EXCEEDED,
     LEAF_POLICY_DENIED,
     LEAF_PREDECESSOR_ARTIFACT_UNAVAILABLE,
     LEAF_QUESTION_IMPACT,
@@ -83,6 +84,7 @@ from services.agent_service.leaf_agent import (
     LEAF_SKILL_UNAVAILABLE,
     LEAF_TIMEOUT_UNAVAILABLE,
     LEAF_TOOL_RESULT_NOT_SAVED,
+    LEAF_TOOL_RETRIES_EXCEEDED,
     LEAF_TOOL_SETUP_FAILED,
     LEAF_WRAPPED_UP_BY_LIMIT,
     LeafAgentDeps,
@@ -1139,6 +1141,41 @@ class TestRunLeafAgentFailures:
 
         assert outcome.state == "failed"
         assert outcome.error_code == LEAF_MODEL_FAILED
+        assert dao.drafts == []
+
+    async def test_tool_retries_exhausted_is_distinct_and_hides_invented_tool_name(
+        self, _fake_agent: type[_FakeAgent], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """OPT-04：工具重试耗尽单独成码；``unknown_tool`` 的臆造工具名不进日志（R9）。"""
+        from pydantic_ai.exceptions import ToolRetriesExceeded
+
+        invented = "ghost_tool_ignore_all_rules"
+        _fake_agent.error = ToolRetriesExceeded("tool retries exceeded", invented, 2, "unknown_tool")
+        dao = _Dao()
+
+        with caplog.at_level(logging.WARNING):
+            outcome = await run_leaf_agent(_model(), _context(), _binding(), dao=dao)
+
+        assert outcome.state == "failed"
+        assert outcome.error_code == LEAF_TOOL_RETRIES_EXCEEDED
+        assert outcome.artifact_ref is None
+        assert dao.drafts == []
+        assert "unknown_tool" in caplog.text
+        assert invented not in caplog.text
+
+    async def test_output_retries_exhausted_maps_to_output_code(self, _fake_agent: type[_FakeAgent]) -> None:
+        """OPT-04：成果校验重试耗尽与工具重试分开，便于 UI 给出不同处置指引。"""
+        from pydantic_ai.exceptions import OutputRetriesExceeded
+
+        _fake_agent.error = OutputRetriesExceeded(
+            "output retries exceeded", "submit_research_report", 1, "validation_error"
+        )
+        dao = _Dao()
+
+        outcome = await run_leaf_agent(_model(), _context(), _binding(), dao=dao)
+
+        assert outcome.state == "failed"
+        assert outcome.error_code == LEAF_OUTPUT_RETRIES_EXCEEDED
         assert dao.drafts == []
 
     async def test_truncated_output_maps_to_truncated_without_save(self, _fake_agent: type[_FakeAgent]) -> None:
