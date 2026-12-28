@@ -670,7 +670,7 @@ _MAIN_TURN_CAPABILITY_NAMES: frozenset[str] = frozenset(
         "FileUnderstanding",
         "CompactionThreshold",
         "ManualInContextCompaction",
-        "ResetCompaction",
+        "TieredCompaction",
         "ContextWindowGate",
     }
 )

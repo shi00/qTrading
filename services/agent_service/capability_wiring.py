@@ -736,11 +736,12 @@ def build_compaction_capabilities(
     列表相对顺序不影响执行（各能力经 ``get_ordering()`` 声明先后）；主/叶差异仅由
     ``mode`` 表达，避免两处内联装配漂移。
 
-    - ``main_turn``（ADR-0019）：``CompactionThreshold``（阈值硬绑定零模型重置，
+    - ``main_turn``（ADR-0019）：``CompactionThreshold``（阈值硬绑定三级阶梯，
       2.81.0 起策略不再自行判定触发）+ ``ManualInContextCompaction``（仅手动压缩，
-      会话自身模型 + 热缓存前缀，ERR-02）+ ``ResetCompaction(work_log,
-      keep_messages=2)``——自动压缩零模型重置，不挂摘要模型层，也不挂任何
-      摘要溢出桥；
+      会话自身模型 + 热缓存前缀，ERR-02）+ ``TieredCompaction([ClearToolResults,
+      SlidingWindowCompaction, ResetCompaction(work_log, keep_messages=2)])``——自动
+      压缩先清工具结果、再滑窗、最后才换段，``ResetCompaction`` 只作最后一级 tier，
+      不挂摘要模型层；
     - ``leaf``（C-3.1）：``CompactionThreshold``（阈值绑定分层链，decline 时允许其它
       能力兜底）+ ``TieredCompaction([DeduplicateFileReads,
       ClearToolResults, FallbackCompaction([SummarizingCompaction,
@@ -759,16 +760,22 @@ def build_compaction_capabilities(
     if mode == "main_turn":
         if not isinstance(work_log, WorkLog):
             raise ValueError("main_turn compaction requires a WorkLog")
-        # ADR-0019：自动压缩零模型重置。2.81.0 起策略不再自行判定触发条件，
-        # 阈值由核心 ``CompactionThreshold`` 显式请求并硬绑定到重置策略；manual
-        # 走 ``ManualInContextCompaction``（unscoped 时按 ordering 先被询问）。
-        # 直接挂 ``ResetCompaction`` 而非 ``TieredCompaction``：重置不看当前 token
-        # 数，threshold 语义即「主回合换段并公告工作日志」，与 ADR-0019 一致。
-        reset = ResetCompaction(work_log, keep_messages=2)
+        # ADR-0019 §3：自动压缩走「cheap → expensive」三级零模型阶梯，``ResetCompaction``
+        # 只作最后一级 tier（不单独注册，避免与其触发器语义重复）。2.81.0 起策略不再
+        # 自行判定触发条件，阈值由核心 ``CompactionThreshold`` 显式请求并绑定整条阶梯；
+        # manual 仍由 ``ManualInContextCompaction`` 先于阶梯被询问（会话自身模型 + 热缓存前缀）。
+        main_tiered = TieredCompaction(
+            [
+                ClearToolResults(),
+                SlidingWindowCompaction(receipts=True),
+                ResetCompaction(work_log, keep_messages=2),
+            ],
+            target_tokens=target_tokens,
+        )
         return (
-            CompactionThreshold(tokens=target_tokens, capability=reset, fallback=False),
+            CompactionThreshold(tokens=target_tokens, capability=main_tiered, fallback=False),
             ManualInContextCompaction(),
-            reset,
+            main_tiered,
         )
 
     if mode == "leaf":

@@ -815,7 +815,7 @@ class TestBuildMainTurnCapabilities:
     """ADR-0019：窗口已知时工作日志 + 重置压缩最后一级；窗口未知不挂（R21）。"""
 
     def test_known_window_attaches_work_log_and_reset_tier(self) -> None:
-        from pydantic_ai_harness.compaction import ResetCompaction
+        from pydantic_ai_harness.compaction import ResetCompaction, TieredCompaction
         from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLog
 
         capabilities = build_main_turn_capabilities(_snapshot(), scenario_id="agent_research", model=TestModel())
@@ -829,10 +829,16 @@ class TestBuildMainTurnCapabilities:
         assert work_log.record_text is True
         assert work_log.record_thinking is False
 
-        # 2.81.0：重置策略直接注册（阈值 scoped 到它），不再经桥/分层包装。
-        resets = [item for item in capabilities if isinstance(item, ResetCompaction)]
-        assert len(resets) == 1
-        reset = resets[0]
+        # ADR-0019 §3：重置只作三级阶梯的最后一级 tier，不单独注册。
+        assert not any(isinstance(item, ResetCompaction) for item in capabilities)
+        tiered = next(item for item in capabilities if isinstance(item, TieredCompaction))
+        assert [type(tier).__name__ for tier in tiered.tiers] == [
+            "ClearToolResults",
+            "SlidingWindowCompaction",
+            "ResetCompaction",
+        ]
+        reset = tiered.tiers[-1]
+        assert isinstance(reset, ResetCompaction)
         # 公告必须指向同一个已注册日志实例，否则会指向没人写入的日志。
         assert reset.work_log is work_log
         assert reset.keep_messages == 2
@@ -852,14 +858,14 @@ class TestBuildMainTurnCapabilities:
 
     def test_known_window_attaches_compaction_dispatch(self) -> None:
         from pydantic_ai.capabilities import CompactionThreshold
-        from pydantic_ai_harness.compaction import InContextCompaction, ResetCompaction
+        from pydantic_ai_harness.compaction import InContextCompaction, TieredCompaction
 
         capabilities = build_main_turn_capabilities(_snapshot(), scenario_id="agent_research", model=TestModel())
 
-        # 2.81.0：阈值显式挂载并硬绑定零模型重置；手动压缩走 ManualInContextCompaction。
+        # ADR-0019 §3：阈值显式挂载并绑定三级阶梯；手动压缩走 ManualInContextCompaction。
         thresholds = [item for item in capabilities if isinstance(item, CompactionThreshold)]
         assert len(thresholds) == 1
-        assert isinstance(thresholds[0].capability, ResetCompaction)
+        assert isinstance(thresholds[0].capability, TieredCompaction)
         assert thresholds[0].fallback is False
         assert sum(isinstance(item, InContextCompaction) for item in capabilities) == 1
 
@@ -879,11 +885,11 @@ class TestMainTurnCompactionDispatch:
     """ERR-02：主回合 ``compact_history`` 按 reason 分流（自动零模型重置 / 手动原生在上下文压缩）。"""
 
     @staticmethod
-    def _stack() -> tuple[Any, tuple[Any, ...]]:
+    def _stack(target_tokens: int = 100_000) -> tuple[Any, tuple[Any, ...]]:
         from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLog
 
         work_log = WorkLog(InMemoryWorkLogStore())
-        return work_log, build_compaction_capabilities(mode="main_turn", target_tokens=100_000, work_log=work_log)
+        return work_log, build_compaction_capabilities(mode="main_turn", target_tokens=target_tokens, work_log=work_log)
 
     @staticmethod
     def _history() -> list[Any]:
@@ -900,7 +906,8 @@ class TestMainTurnCompactionDispatch:
         from pydantic_ai.messages import CompactionPart, ModelResponse, TextPart
         from pydantic_ai.models.function import AgentInfo, FunctionModel
 
-        work_log, stack = self._stack()
+        # 目标极小，保证阶梯一路升级到最后的重置层（阶梯按 cheap→expensive 逐级重测）。
+        work_log, stack = self._stack(target_tokens=1)
         seen: list[list[Any]] = []
 
         def respond(messages: list[Any], _info: AgentInfo) -> ModelResponse:
@@ -915,7 +922,9 @@ class TestMainTurnCompactionDispatch:
         # 零模型调用：只有真实回答一次请求，压缩本身不产生模型请求。
         assert len(seen) == 1
         records = result.compactions
-        assert [record.handler for record in records] == ["reset"]
+        assert [record.handler for record in records] == ["tiered"]
+        # 阶梯内部实际跑到重置层（历史无工具结果可清、不足滑窗门槛）。
+        assert records[0].metadata["tiers"] == ["reset"]
         sent_parts = [part for message in seen[0] for part in getattr(message, "parts", ())]
         assert any(isinstance(part, CompactionPart) for part in sent_parts)
         # 系统提示保留在最前（框架契约：standing system prompt 必须在压缩边界之前）。
@@ -978,12 +987,11 @@ class TestBuildCompactionCapabilities:
         work_log = self._work_log()
         capabilities = build_compaction_capabilities(mode="main_turn", target_tokens=1000, work_log=work_log)
 
-        # 2.81.0：显式阈值（硬绑定零模型重置）+ 仅手动压缩的在上下文压缩 +
-        # 直接注册的重置策略（桥与分层包装已退役）。
+        # ADR-0019 §3：显式阈值（绑定三级阶梯）+ 仅手动压缩的在上下文压缩 + 阶梯本身。
         assert [type(capability).__name__ for capability in capabilities] == [
             "CompactionThreshold",
             "ManualInContextCompaction",
-            "ResetCompaction",
+            "TieredCompaction",
         ]
         threshold = capabilities[0]
         assert isinstance(threshold, CompactionThreshold)
@@ -992,7 +1000,14 @@ class TestBuildCompactionCapabilities:
         assert threshold.fallback is False
         manual = capabilities[1]
         assert isinstance(manual, InContextCompaction)
-        reset = capabilities[2]
+        tiered = capabilities[2]
+        assert isinstance(tiered, TieredCompaction)
+        assert [type(tier).__name__ for tier in tiered.tiers] == [
+            "ClearToolResults",
+            "SlidingWindowCompaction",
+            "ResetCompaction",
+        ]
+        reset = tiered.tiers[-1]
         assert isinstance(reset, ResetCompaction)
         # 公告必须指向同一个已注册日志实例，否则会指向没人写入的日志。
         assert reset.work_log is work_log
@@ -1032,22 +1047,28 @@ class TestBuildCompactionCapabilities:
 
     def test_main_turn_matches_builder_stack(self) -> None:
         from pydantic_ai.capabilities import CompactionThreshold
-        from pydantic_ai_harness.compaction import ResetCompaction
+        from pydantic_ai_harness.compaction import ResetCompaction, TieredCompaction
         from pydantic_ai_harness.work_log import WorkLog
 
         built = build_main_turn_capabilities(_snapshot(), scenario_id="agent_research", model=TestModel())
-        built_reset = next(item for item in built if isinstance(item, ResetCompaction))
+        built_tiered = next(item for item in built if isinstance(item, TieredCompaction))
+        built_reset = built_tiered.tiers[-1]
         work_log = next(item for item in built if isinstance(item, WorkLog))
 
         factory_capabilities = build_compaction_capabilities(mode="main_turn", target_tokens=1000, work_log=work_log)
-        factory_reset = next(item for item in factory_capabilities if isinstance(item, ResetCompaction))
+        factory_tiered = next(item for item in factory_capabilities if isinstance(item, TieredCompaction))
+        factory_reset = factory_tiered.tiers[-1]
 
-        # 装配点与工厂同源：重置策略参数一致，且阈值都 scoped 到该重置实例。
+        # 装配点与工厂同源：阶梯形态与重置参数一致，且阈值都 scoped 到该阶梯实例。
+        assert isinstance(built_reset, ResetCompaction)
         assert type(factory_reset) is type(built_reset)
         assert factory_reset.keep_messages == built_reset.keep_messages
         assert factory_reset.work_log is built_reset.work_log
+        assert [type(tier).__name__ for tier in factory_tiered.tiers] == [
+            type(tier).__name__ for tier in built_tiered.tiers
+        ]
         factory_threshold = next(item for item in factory_capabilities if isinstance(item, CompactionThreshold))
-        assert factory_threshold.capability is factory_reset
+        assert factory_threshold.capability is factory_tiered
 
     @pytest.mark.parametrize("bad", [True, False, 0, -1, 1.5, "10", None])
     def test_bad_target_tokens_rejected(self, bad: Any) -> None:
