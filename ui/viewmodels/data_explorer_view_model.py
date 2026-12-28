@@ -148,6 +148,11 @@ class DataExplorerViewModel(ObservableViewModelMixin[DataExplorerState]):
         # 记录 is_loading 的持有代次, 使旧代次收尾不得清掉新代次的加载态。
         self._table_generation: int = 0
         self._loading_generation: int | None = None
+        # D09-07: SQL 控制台请求代次。每次 execute_sql 取新代次, 只有最新代次可写回
+        # state — 晚到的慢查询不得覆盖新查询结果。_sql_executing_generation 记录
+        # sql_is_executing 的持有代次, 使先完成者不得提前复位后发查询的执行态。
+        self._sql_generation: int = 0
+        self._sql_executing_generation: int | None = None
         self._init_mixin_fields()
 
     def _set_state(self, **changes: Any) -> None:
@@ -176,6 +181,10 @@ class DataExplorerViewModel(ObservableViewModelMixin[DataExplorerState]):
         if self._disposed:
             return
         self._disposed = True
+        # D09-07: 递增 SQL 代次并释放执行态所有权 — dispose 后迟到的查询回执代次必然
+        # 失配, 既不写 state 也不复位执行态 (与 _set_state 的 disposed guard 双重防护)。
+        self._sql_generation += 1
+        self._sql_executing_generation = None
         # 直接赋值, 不通过 _set_state (避免触发 _notify 且避开 disposed guard).
         self._state = replace(
             self._state,
@@ -185,6 +194,7 @@ class DataExplorerViewModel(ObservableViewModelMixin[DataExplorerState]):
             table_rows=(),
             tables_loaded=False,
             error_message=None,
+            sql_is_executing=False,
             sql_success=False,
             sql_result_columns=(),
             sql_result_rows=(),
@@ -627,6 +637,12 @@ class DataExplorerViewModel(ObservableViewModelMixin[DataExplorerState]):
         返回原始 dict ``{success, data, error}`` (供测试/状态显示), 同时将结果
         转换为 ``sql_success``/``sql_result_columns``/``sql_result_rows``/``sql_error``
         写入 state (供 View 渲染).
+
+        D09-07 并发/乱序隔离: 每次调用取新代次 (``_sql_generation``), 只有最新代次的
+        回执可写 state —— 按钮禁用生效前的双击窗口或并发调用时, 晚返回的慢查询不得
+        覆盖新查询结果; ``sql_is_executing`` 由 ``_sql_executing_generation`` 记录持有
+        代次, 先完成者不得提前复位后发查询的执行态。返回值契约不变: 每次调用仍返回
+        自己查询的原始 dict (即便其 state 写入已被更新的查询取代)。
         """
         ensure_correlation_id()
         if self._disposed:
@@ -634,9 +650,20 @@ class DataExplorerViewModel(ObservableViewModelMixin[DataExplorerState]):
         if not sql or not sql.strip():
             return {"success": False, "data": None, "error": "Empty query"}
 
+        generation = self._sql_generation + 1
+        self._sql_generation = generation
+        self._sql_executing_generation = generation
         self._set_state(sql_is_executing=True)
         try:
             result = await self._tp.run_async(TaskType.CPU, self._db.execute_sql, sql)
+            if generation != self._sql_generation:
+                # D09-07: 旧代次回执 (含 dispose 后迟到) 不得写 state — 避免慢查询覆盖新结果
+                logger.debug(
+                    "[DataExplorerVM] Discard stale SQL result (generation %d -> %d).",
+                    generation,
+                    self._sql_generation,
+                )
+                return result
             # 声明式: 结果写入 state (L771 合规, tuple[Row, ...])
             state_fields = _sql_result_to_state_fields(result)
             # D6: DB 层直接返回的文本错误 (无 i18n key, 如 "Only SELECT allowed")
@@ -673,10 +700,16 @@ class DataExplorerViewModel(ObservableViewModelMixin[DataExplorerState]):
                 "data": None,
                 "error": SqlErrorInfo(msg.key, msg.params, raw_detail=safe_error(e)),
             }
-            self._set_state(**_sql_result_to_state_fields(error_result))
+            # D09-07: 旧代次的失败回执同样不得改写新查询已写入的成功态
+            if generation == self._sql_generation:
+                self._set_state(**_sql_result_to_state_fields(error_result))
             return error_result
         finally:
-            self._set_state(sql_is_executing=False)
+            # D09-07: 仅持有执行态的代次可复位, 避免先完成者提前关闭后发查询的执行态
+            # (否则后发查询在途时按钮已恢复可用)。
+            if self._sql_executing_generation == generation:
+                self._sql_executing_generation = None
+                self._set_state(sql_is_executing=False)
 
     def get_table_alias(self, table_name: str) -> str:
         """获取表别名 (Task 5.1: 从 View 迁入, 内聚到 VM).
