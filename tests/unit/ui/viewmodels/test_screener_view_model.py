@@ -517,13 +517,17 @@ class TestRunOwnership:
         assert a._run_unique_key != b._run_unique_key
 
     def test_release_run_ignores_stale_task_id(self, vm):
-        """旧任务的 finally 不得清空已被新任务占用的句柄。"""
+        """旧任务的 finally 不得清空已被新任务占用的句柄与提交标记（id-scoped）。"""
         vm._active_task_id = "new-task"
+        vm._strategy_submitted = True
+
         vm._release_run("old-task")
         assert vm._active_task_id == "new-task"
+        assert vm._strategy_submitted is True
 
         vm._release_run("new-task")
         assert vm._active_task_id is None
+        assert vm._strategy_submitted is False
 
     def test_terminal_notify_releases_when_coroutine_never_ran(self, vm):
         """协程体未执行 (排队期取消) 时，终态订阅兜底释放占用。"""
@@ -628,14 +632,99 @@ class TestRunOwnership:
         assert list(vm._full_results["ts_code"]) == ["000001.SZ"]
 
     def test_terminal_notify_ignores_missing_id(self, vm):
-        """快照中无该 ID (尚未 enqueue) 时不得误释放。"""
+        """快照中无该 ID 且 TaskManager 仍持有 unique_key 占位（尚未 enqueue）时不得误释放。"""
         vm._active_task_id = "t1"
-        vm._update_pagination(loading=True)
+        vm._strategy_submitted = True
+        vm._update_pagination(loading=True, is_screening=True)
+        vm._run_loading_owner = vm._begin_loading_operation()
 
-        vm._on_tasks_updated([_terminal_task("t2", "COMPLETED")])
+        with patch.object(vm._tm, "is_unique_key_active", return_value=True) as mock_probe:
+            vm._on_tasks_updated([_terminal_task("t2", "COMPLETED")])
 
+        mock_probe.assert_called_once_with(vm._run_unique_key)
         assert vm._active_task_id == "t1"
         assert vm.state.loading is True
+        assert vm.state.is_screening is True
+
+    def test_cleared_task_releases_run_when_unique_key_gone(self, vm):
+        """D09-06: 快照无该 ID 且占位已释放（取消 + clear_finished 双清）→ 兜底释放运行。"""
+        vm._active_task_id = "t1"
+        vm._strategy_submitted = True
+        vm._run_loading_owner = vm._begin_loading_operation()
+        vm._set_state(loading=True, is_screening=True)
+
+        with patch.object(vm._tm, "is_unique_key_active", return_value=False):
+            vm._on_tasks_updated([])
+
+        assert vm._active_task_id is None
+        assert vm._strategy_submitted is False
+        assert vm.state.loading is False
+        assert vm.state.is_screening is False
+        assert vm.state.status_message.key == "screener_cancelled"
+
+    @pytest.mark.asyncio
+    async def test_resubscribe_after_cancel_and_clear_finished_releases_run(self, vm):
+        """D09-06: 提交 → 退订 → 取消并 clear_finished → 重订阅，运行占用必须释放且可再运行。"""
+        mgr = TaskManager()
+        mgr._loop = asyncio.get_running_loop()
+        _configure_strategy(vm)
+        vm.subscribe_task_manager()
+
+        sem = asyncio.Semaphore(1)
+        await sem.acquire()  # 占满信号量 → 任务停留 QUEUED，协程体不执行
+        try:
+            with patch.object(mgr, "_get_semaphore", return_value=sem):
+                await vm.run_strategy("k", save_results=False)
+                task_id = vm._active_task_id
+                assert task_id is not None
+                assert vm.state.is_screening is True
+
+                # 切页退订（错过取消/清理的订阅通知）
+                vm.unsubscribe_task_manager()
+                vm.cancel_strategy()
+                for _ in range(50):
+                    await asyncio.sleep(0.01)
+                    if mgr.get_task(task_id) is None or mgr.get_task(task_id).status == TaskStatus.CANCELLED:
+                        break
+                # 「清理已完成」把任务从 _tasks/_history 双清（不触达已退订的订阅者）
+                with patch.object(mgr, "_schedule_coro", side_effect=lambda coro, *a, **kw: coro.close()):
+                    mgr._clear_finished_impl()
+                assert mgr.get_task(task_id) is None
+
+                # 切回选股页重订阅：首次推送快照中已无该 ID
+                vm.subscribe_task_manager()
+
+                assert vm._active_task_id is None
+                assert vm._strategy_submitted is False
+                assert vm.state.loading is False
+                assert vm.state.is_screening is False
+
+                # 可再次提交运行（无永久卡死）
+                await vm.run_strategy("k", save_results=False)
+                assert vm._active_task_id is not None
+                assert vm.state.is_screening is True
+                vm.cancel_strategy()
+                for _ in range(50):
+                    await asyncio.sleep(0.01)
+                    if vm._active_task_id is None:
+                        break
+        finally:
+            sem.release()
+            vm.unsubscribe_task_manager()
+
+    def test_terminal_notify_resets_is_screening_when_loading_taken_over(self, vm):
+        """D3-11/D09-06: 排序释放 loading 后运行终态仍须复位 is_screening（不得永挂运行态）。"""
+        vm._active_task_id = "t1"
+        vm._run_loading_owner = vm._begin_loading_operation()
+        vm._set_state(loading=True, is_screening=True)
+        # 排序操作接管并结束 loading，运行仍在进行（loading=False + is_screening=True）
+        vm._set_state(**vm._release_loading_operation(vm._loading_owner))
+
+        vm._on_tasks_updated([_terminal_task("t1", "COMPLETED")])
+
+        assert vm._active_task_id is None
+        assert vm.state.loading is False
+        assert vm.state.is_screening is False
 
     def test_terminal_notify_retains_when_running(self, vm):
         """非终态 (RUNNING) 时保留句柄。"""

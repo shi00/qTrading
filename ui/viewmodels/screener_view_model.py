@@ -402,20 +402,39 @@ class ScreenerViewModel(
 
         # F02: 终态订阅兜底释放 — 协程体尚未执行（排队期取消）时，_execute_screening 的
         # finally 不会运行，需经 TaskManager 快照释放占用，避免永久 loading / 句柄泄漏。
-        # 仅在快照中「确实找到该 ID 且已终态」时动作；未找到不误释放（任务可能尚未 enqueue）。
-        if self._active_task_id is not None:
-            owned = next((t for t in tasks if getattr(t, "id", None) == self._active_task_id), None)
-            status_name = getattr(getattr(owned, "status", None), "name", None) if owned is not None else None
-            if status_name in ("COMPLETED", "FAILED", "CANCELLED"):
-                self._active_task_id = None
-                # VMS-F03: 仅释放本运行持有的 loading；若 loading 已被排序/历史等新操作
-                # 接管，release 为空 dict，只上报运行终态而不清他人的 loading。
-                release = self._finish_run_loading(self._run_loading_owner)
-                if self._state.loading:
-                    cancelled = status_name == "CANCELLED"
-                    self._set_state(
-                        status_message=Message("screener_cancelled" if cancelled else "screener_exec_error"),
-                        status_color="warning" if cancelled else "error",
-                        status_action_key=None,
-                        **release,
-                    )
+        if self._active_task_id is None:
+            return
+        owned = next((t for t in tasks if getattr(t, "id", None) == self._active_task_id), None)
+        status_name = getattr(getattr(owned, "status", None), "name", None) if owned is not None else None
+        if status_name in ("COMPLETED", "FAILED", "CANCELLED"):
+            self._release_run(self._active_task_id)
+            cancelled = status_name == "CANCELLED"
+            # VMS-F03: 仅释放本运行持有的 loading（被排序/历史等新操作接管时 release 为空
+            # dict）；D3-11: is_screening 为运行作用域唯一 owner，运行终结必须无条件复位
+            # （loading 曾被排序接管并释放时也不得永挂运行态）。
+            changes: dict[str, object] = {
+                **self._finish_run_loading(self._run_loading_owner),
+                "task_unlocked": True,
+            }
+            if self._state.loading:
+                # 仅在本运行仍持有 loading 时上报运行终态文案，避免覆盖后发操作的状态提示。
+                changes.update(
+                    status_message=Message("screener_cancelled" if cancelled else "screener_exec_error"),
+                    status_color="warning" if cancelled else "error",
+                    status_action_key=None,
+                )
+            self._set_state(**changes)
+        elif owned is None and not self._tm.is_unique_key_active(self._run_unique_key):
+            # D09-06: 快照里已无该 ID，且 TaskManager 已不再持有本运行的 unique_key 占位
+            # → 任务已被取消并从 _tasks/_history 双清（切页退订期间错过终态通知）。
+            # 此时运行生命周期同样已终结，按取消语义兜底释放；占位仍活跃（已提交但尚未
+            # enqueue）时不得动作。is_unique_key_active 与 submit_task 共用同一把锁，
+            # 读取原子，复用既有公开探测入口而非新造机制。
+            self._release_run(self._active_task_id)
+            self._set_state(
+                **self._finish_run_loading(self._run_loading_owner),
+                task_unlocked=True,
+                status_message=Message("screener_cancelled"),
+                status_color="warning",
+                status_action_key=None,
+            )
