@@ -750,6 +750,7 @@ def test_invoke_agent_passes_timeout_to_agent_run(monkeypatch: pytest.MonkeyPatc
             timeout: float | None = None,
             deps: Any = None,
             event_stream_handler: Any = None,
+            user_id: str | None = None,
         ) -> Any:
             calls.append((usage_limits, model_settings, timeout))
             return SimpleNamespace(output="回答")
@@ -997,6 +998,7 @@ def test_invoke_agent_uses_main_turn_usage_limits(monkeypatch: pytest.MonkeyPatc
             message_history: Any = None,
             deps: Any = None,
             event_stream_handler: Any = None,
+            user_id: str | None = None,
         ) -> Any:
             calls.append((prompt, usage_limits))
             return SimpleNamespace(output="回答")
@@ -1032,6 +1034,7 @@ def test_invoke_agent_applies_configured_cost_limit(monkeypatch: pytest.MonkeyPa
             message_history: Any = None,
             deps: Any = None,
             event_stream_handler: Any = None,
+            user_id: str | None = None,
         ) -> Any:
             captured.append(usage_limits)
             return SimpleNamespace(output="回答")
@@ -1060,6 +1063,7 @@ def test_invoke_agent_passes_frozen_history_to_agent_run(monkeypatch: pytest.Mon
             message_history: list[Any] | None = None,
             deps: Any = None,
             event_stream_handler: Any = None,
+            user_id: str | None = None,
         ) -> Any:
             captured.append(message_history)
             captured_deps.append(deps)
@@ -1104,6 +1108,30 @@ def test_invoke_agent_passes_conversation_instead_of_message_history(monkeypatch
     assert captured["conversation"] is conversation
     assert "message_history" not in captured
     assert out == [conversation]
+
+
+def test_invoke_agent_carries_only_redacted_user_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    """OPT-06：主回合把用户域以不可逆哈希交给原生 ``user_id``，明文用户域不外发（R9）。"""
+
+    import services.agent_service.main_turn_model as main_turn_model
+    from core.agent_types import redacted_user_id
+
+    captured: dict[str, Any] = {}
+
+    class _Agent:
+        async def run(self, prompt: str, **kwargs: Any) -> Any:
+            captured.update(kwargs)
+            return SimpleNamespace(output="回答")
+
+    monkeypatch.setattr(main_turn_model, "_build_agent", lambda *_args, **_kwargs: _Agent())
+
+    assert asyncio.run(main_turn_model._invoke_agent(object(), request=_request())) == "回答"
+
+    user_id = captured["user_id"]
+    assert user_id == redacted_user_id(_IDENTITY.user_scope) == redacted_user_id("u1")
+    assert user_id != _IDENTITY.user_scope
+    assert "u1" not in user_id
+    assert len(user_id) == 16
 
 
 @pytest.mark.asyncio

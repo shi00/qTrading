@@ -55,6 +55,7 @@ from core.agent_types import (
     SourceVersionRef,
     decode_role_definition,
     json_doc,
+    redacted_user_id,
 )
 from core.model_management_types import ExecutionSnapshot, ModelTurnProtocolError
 from services.agent_service import leaf_agent
@@ -362,6 +363,7 @@ class _FakeAgent:
         timeout: float | None = None,
         usage_limits: Any = None,
         event_stream_handler: Any = None,
+        user_id: str | None = None,
     ) -> _RunResult:
         self.run_calls += 1
         self.prompt = prompt
@@ -374,6 +376,7 @@ class _FakeAgent:
                 "timeout": timeout,
                 "usage_limits": usage_limits,
                 "event_stream_handler": event_stream_handler,
+                "user_id": user_id,
             }
         )
         handler_events = type(self).handler_events
@@ -468,6 +471,17 @@ class TestRunLeafAgentSuccess:
         assert "saved-analyst-prompt" in agent.kwargs["instructions"]
         assert "analyst" in agent.kwargs["instructions"]
         assert agent.deps.session_id == "session-1"
+
+    async def test_run_carries_only_redacted_user_id(self, _fake_agent: type[_FakeAgent]) -> None:
+        """OPT-06：叶把用户域以不可逆哈希交给原生 ``user_id``，明文用户域不外发（R9）。"""
+
+        await run_leaf_agent(_model(), _context(), _binding(), dao=_Dao())
+
+        user_id = _fake_agent.instances[0].run_kwargs[0]["user_id"]
+        assert user_id == redacted_user_id("user-1")
+        assert user_id != "user-1"
+        assert "user-1" not in user_id
+        assert len(user_id) == 16
 
     async def test_typed_report_fields_are_saved_verbatim(self, _fake_agent: type[_FakeAgent]) -> None:
         """A-3：强类型成果字段如实落库（摘要/要点/结构化行/证据/缺口/局限）。"""

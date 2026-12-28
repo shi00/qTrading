@@ -66,6 +66,7 @@ from core.agent_types import (
     decode_json_doc,
     is_digest,
     json_doc,
+    redacted_user_id,
 )
 from core.model_management_types import ModelTurnProtocolError
 from services.agent_service.builtin_read_tools import (
@@ -1516,6 +1517,9 @@ async def run_leaf_agent(
             deps=deps,
             model_settings=settings,
             usage_limits=_leaf_usage_limits(),
+            # OPT-06：原生 ``user_id`` 只收不可逆脱敏标识（R9：不把明文用户域写入
+            # 模型请求归属/持久会话元数据）。
+            user_id=redacted_user_id(deps.user_scope),
         )
         if binding.budget is None:
             return await run

@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import warnings
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -174,6 +175,30 @@ class TestResolvePromptCacheSettings:
         )
 
         assert resolve_prompt_cache_settings(snapshot, scenario_id="agent_research", connection_id="conn-2") == {}
+
+    def test_static_settings_carry_no_credential_headers(self) -> None:
+        """OPT-06：静态 ``model_settings`` 禁带鉴权头。
+
+        2.84.0 会把持久运行静态设置里的 ``Authorization`` / ``*-key`` / ``*-token`` /
+        ``*-secret`` 连同每个模型请求一起记入 durable 历史（R9/R10），并发出
+        ``PydanticAIDeprecationWarning``（``UserWarning`` 子类，**不会**被本仓库
+        ``error::DeprecationWarning`` 升级为失败），故必须用硬断言守住：静态设置里
+        一旦出现凭据头即测试失败，动态租户头只能经 ``resolve_model_settings`` 注入。
+        """
+
+        from pydantic_ai._request_settings import credential_header_names, warn_recorded_credential_headers
+        from pydantic_ai._warnings import PydanticAIDeprecationWarning
+
+        settings = resolve_prompt_cache_settings(_snapshot(), scenario_id="agent_research")
+        assert credential_header_names(cast(Any, settings)) == []
+        # 无凭据头时同一判据不告警（不制造假红灯）。
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            warn_recorded_credential_headers(cast(Any, settings))
+
+        # 守护有效性反向证据：静态设置若带上凭据头，判据确实会告警。
+        with pytest.warns(PydanticAIDeprecationWarning):
+            warn_recorded_credential_headers(cast(Any, {"extra_headers": {"Authorization": "Bearer redacted"}}))
 
 
 class TestResolveLeafContextWindows:

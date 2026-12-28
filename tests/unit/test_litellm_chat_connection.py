@@ -715,6 +715,19 @@ class TestInvokeChatConnectionNonStream:
         assert _claude_thinking_mode("anthropic/claude-3-7-sonnet-20250219") == "none"
         assert _claude_thinking_mode("openai/gpt-4o-mini") == "none"
 
+    def test_claude_56_generation_is_adaptive(self):
+        """OPT-06：Claude 5.6 代际（``claude-opus-5-6`` / ``claude-sonnet-5-6``）识别为 adaptive。"""
+
+        assert _claude_thinking_mode("anthropic/claude-opus-5-6") == "adaptive"
+        assert _claude_thinking_mode("anthropic/claude-sonnet-5-6") == "adaptive"
+        assert _claude_thinking_mode("anthropic/claude-sonnet-5.6") == "adaptive"
+        # 托管 id 同型（Bedrock / Vertex 的 ``anthropic.claude-...`` 与 ``@date`` 后缀）。
+        assert _claude_thinking_mode("bedrock/anthropic.claude-opus-5-6") == "adaptive"
+        assert _claude_thinking_mode("vertex_ai/claude-sonnet-5-6@20260101") == "adaptive"
+        # 5.x 无次版本仍按自适应代际处理，4.5 保持预算制（不得一并升格）。
+        assert _claude_thinking_mode("anthropic/claude-opus-5") == "adaptive"
+        assert _claude_thinking_mode("anthropic/claude-sonnet-4-5") == "budgeted"
+
     async def test_dot_version_adaptive_model_requests_thinking_summary(self):
         """R2-03：``claude-sonnet-4.6`` 点号写法同样进入 adaptive 摘要路径。"""
 
