@@ -118,6 +118,9 @@ LEAF_SUMMARY_DURABILITY_NAME: Final[str] = "leaf_compaction_summary"
 LEAF_TOOL_OUTPUT_SPILL_CHARS: Final[int] = 8192
 #: 溢出后回给模型的预览字符数（头 + 尾）。
 LEAF_TOOL_OUTPUT_PREVIEW_CHARS: Final[int] = 8000
+#: 清空旧工具结果的最小回收比例（OPT-01）：低于「历史估算 token 的 25%」不清，
+#: 避免为极小收益打断 prompt cache；越过窗口 90% 后由策略自身忽略该比例。
+_MIN_CLEAR_FRACTION: Final[float] = 0.25
 
 
 def _resolve_frozen_connection(
@@ -786,7 +789,11 @@ def build_compaction_capabilities(
         # manual 仍由 ``ManualInContextCompaction`` 先于阶梯被询问（会话自身模型 + 热缓存前缀）。
         main_tiered = TieredCompaction(
             [
-                ClearToolResults(),
+                # OPT-01：``min_clear_fraction`` 让「清空少量旧工具结果」不再每次越阈就
+                # 打断 prompt cache（历史停在阈值附近时每几轮就会跨阈，只清刚掉出
+                # keep_pairs 的几条，收益极小却从最老一条起缓存全失效）。回收不足 25%
+                # 即拒绝，交给后两级更贵的回收手段；越过窗口 90% 后该比例自动失效。
+                ClearToolResults(min_clear_fraction=_MIN_CLEAR_FRACTION),
                 SlidingWindowCompaction(receipts=True),
                 ResetCompaction(work_log, keep_messages=2),
             ],
@@ -819,7 +826,8 @@ def build_compaction_capabilities(
         leaf_tiered = TieredCompaction(
             [
                 DeduplicateFileReads(file_key=_file_read_key),
-                ClearToolResults(),
+                # OPT-01：同主回合，回收不足 25% 不清（守住叶侧长会话的 prompt cache）。
+                ClearToolResults(min_clear_fraction=_MIN_CLEAR_FRACTION),
                 chain(),
             ],
             target_tokens=target_tokens,

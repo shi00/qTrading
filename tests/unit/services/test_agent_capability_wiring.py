@@ -901,6 +901,68 @@ class TestMainTurnCompactionDispatch:
             ModelRequest(parts=[UserPromptPart("第二轮问题")]),
         ]
 
+    def test_clear_tier_requires_quarter_of_history(self) -> None:
+        """OPT-01：主回合三级阶梯与叶分层链的首级清空都要求回收 ≥25% 历史。"""
+        from pydantic_ai_harness.compaction import ClearToolResults, TieredCompaction
+
+        _, main_stack = self._stack()
+        main_tiered = next(item for item in main_stack if isinstance(item, TieredCompaction))
+        assert isinstance(main_tiered.tiers[0], ClearToolResults)
+        assert main_tiered.tiers[0].min_clear_fraction == 0.25
+
+        leaf_stack = build_compaction_capabilities(
+            mode="leaf",
+            target_tokens=100_000,
+            summary_keep_messages=2,
+            summary_kwargs={
+                "summary_prompt": "summarize {messages}",
+                "instructions": "be terse",
+                "summary_window_tokens": 4096,
+                "summary_output_reserve_tokens": OUTPUT_RESERVE_TOKENS,
+                "tokenizer_model": None,
+                "supports_image_input": False,
+            },
+        )
+        leaf_tiered = next(item for item in leaf_stack if isinstance(item, TieredCompaction))
+        assert isinstance(leaf_tiered.tiers[1], ClearToolResults)
+        assert leaf_tiered.tiers[1].min_clear_fraction == 0.25
+
+    def test_threshold_clear_declines_when_reclaim_below_fraction(self) -> None:
+        """OPT-01 行为面：可回收量不足 25% 时首级清空拒绝，阶梯升级到后续层级。"""
+        from pydantic_ai import Agent, CompactionOptions
+        from pydantic_ai.messages import (
+            ModelRequest,
+            ModelResponse,
+            SystemPromptPart,
+            TextPart,
+            ToolCallPart,
+            ToolReturnPart,
+            UserPromptPart,
+        )
+        from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+        work_log, stack = self._stack(target_tokens=1)
+        seen: list[list[Any]] = []
+
+        def respond(messages: list[Any], _info: AgentInfo) -> ModelResponse:
+            seen.append(list(messages))
+            return ModelResponse(parts=[TextPart("ok")])
+
+        history = [
+            ModelRequest(parts=[SystemPromptPart("系统指令"), UserPromptPart("查一下")]),
+            ModelResponse(parts=[ToolCallPart(tool_name="probe", args={}, tool_call_id="c1")]),
+            ModelRequest(parts=[ToolReturnPart(tool_name="probe", content="ok", tool_call_id="c1")]),
+            # 主体是正文而非工具结果 → 清空旧工具结果只能回收极小比例。
+            ModelResponse(parts=[TextPart("长篇正文" * 400)]),
+            ModelRequest(parts=[UserPromptPart("继续")]),
+        ]
+        agent: Agent[Any, str] = Agent(FunctionModel(respond), capabilities=[work_log, *stack])
+        result = agent.run_sync("本轮问题", message_history=history, compact=CompactionOptions(reason="threshold"))
+
+        assert [record.handler for record in result.compactions] == ["tiered"]
+        # 回收不足 25%：首级清空拒绝（不是 clear），由更贵层级接住。
+        assert "clear" not in result.compactions[0].metadata["tiers"]
+
     def test_threshold_compaction_resets_without_model_call(self) -> None:
         from pydantic_ai import Agent, CompactionOptions
         from pydantic_ai.messages import CompactionPart, ModelResponse, TextPart
