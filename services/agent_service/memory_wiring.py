@@ -12,6 +12,8 @@
   source 已按用户域隔离，故 ``scope='all'`` 不越权；source 实现 ``search``，
   检索下推到 PostgreSQL（2.81.0 ``SearchableHistorySource``），不传
   ``max_scanned_messages``（原生对可检索源传非默认值直接 ``UserError``）。
+  ``search_when`` 固定为 :data:`core.prompt_base.CONVERSATION_SEARCH_WHEN_DEFAULT`
+  （按需检索），避免新任务盲目检索历史浪费步数（OPT-05）。
 
 边界：引擎未绑定 / 用户域非法 → 一律**不挂载**并记录 warning（R21：不伪造可用记忆，
 也不静默降级为「无历史」以外的行为）。本模块不做 SQL（SQL 在 data 层）。
@@ -29,6 +31,7 @@ from pydantic_ai_harness.memory import Memory, PostgresMemoryStore
 from pydantic_ai_harness.memory._store import validate_store_path
 
 from core.agent_types import AgentErrorCode, AgentServiceError
+from core.prompt_base import CONVERSATION_SEARCH_WHEN_DEFAULT
 from data.persistence.agent_memory_pool import PsycopgRawPoolAdapter, delete_memory_prefix
 from services.agent_service.guardrail_wiring import build_artifact_scanner
 from services.agent_service.history_source import AgentDaoHistorySource
@@ -114,6 +117,7 @@ class AgentMemoryServices:
                 ConversationSearch(
                     AgentDaoHistorySource(self._dao, user_scope=user_scope),
                     scope="all",
+                    search_when=CONVERSATION_SEARCH_WHEN_DEFAULT,
                 )
             )
         return tuple(capabilities)
