@@ -625,6 +625,51 @@ def build_preflight_card(
     return section_card(rows)
 
 
+def _build_composer_input(
+    state: ResearchObserverState,
+    *,
+    on_composer_text: Callable[[str], None],
+    on_send: Callable[[], None],
+) -> ft.TextField:
+    """共享 Composer 输入框（Enter 发送 / Shift+Enter 换行，IME 组合态安全）。
+
+    Flet 1.2 起 ``shift_enter=True`` 在 IME 组合态（如中文拼音选词）下不误触发
+    ``on_submit``（1.1 系列存在选词 Enter 误发送，故此前未开启）。提交门控：
+
+    ① ``composer_available`` / ``composer_pending`` / ``preflight_pending`` 为真时
+       忽略 Enter——出站预检待确认期间禁止用 Enter 绕过预检直接重发；
+    ② 优先取事件控件最新值并补一次同步，规避「快速打字紧接 Enter」时
+       ``on_change`` 尾字未落定的竞态。
+    """
+
+    def _handle_submit(e: ft.ControlEvent) -> None:
+        if not state.composer_available or state.composer_pending or state.preflight_pending:
+            return
+        control = getattr(e, "control", None)
+        raw = getattr(control, "value", None)
+        latest = str(raw if raw is not None else state.composer_text)
+        if latest != state.composer_text:
+            on_composer_text(latest)
+        if latest.strip():
+            on_send()
+
+    return ft.TextField(
+        # 输入态跟随首问草稿本身，而不是面板位置。
+        key="agent_research_composer_input",
+        value=state.composer_text,
+        label=I18n.get("agent_research_composer_label"),
+        hint_text=I18n.get("agent_research_composer_hint"),
+        multiline=True,
+        shift_enter=True,  # Flet 1.2 起 IME 组合态 Enter 安全；Enter 提交 / Shift+Enter 换行
+        min_lines=1,
+        max_lines=4,
+        text_size=AppStyles.FONT_SIZE_BODY_SM,
+        disabled=not state.composer_available or state.composer_pending,
+        on_change=lambda e: on_composer_text(e.control.value or ""),
+        on_submit=_handle_submit,
+    )
+
+
 def build_composer(
     state: ResearchObserverState,
     *,
@@ -647,21 +692,7 @@ def build_composer(
     rows.append(build_model_selection(state, on_select_model=on_select_model, on_select_role=on_select_role))
     if not state.composer_available:
         rows.append(hint_text("agent_research_composer_unavailable"))
-    rows.append(
-        ft.TextField(
-            # 输入态跟随首问草稿本身，而不是面板位置。
-            key="agent_research_composer_input",
-            value=state.composer_text,
-            label=I18n.get("agent_research_composer_label"),
-            hint_text=I18n.get("agent_research_composer_hint"),
-            multiline=True,
-            min_lines=1,
-            max_lines=4,
-            text_size=AppStyles.FONT_SIZE_BODY_SM,
-            disabled=not state.composer_available or state.composer_pending,
-            on_change=lambda e: on_composer_text(e.control.value or ""),
-        )
-    )
+    rows.append(_build_composer_input(state, on_composer_text=on_composer_text, on_send=on_send))
     mode_row: list[ft.Control] = []
     for mode in COMPOSER_MODES:
         selected = state.composer_mode == mode
@@ -741,20 +772,7 @@ def build_composer_dock(
     rows: list[ft.Control] = []
     if not state.composer_available:
         rows.append(hint_text("agent_research_composer_unavailable"))
-    rows.append(
-        ft.TextField(
-            key="agent_research_composer_input",
-            value=state.composer_text,
-            label=I18n.get("agent_research_composer_label"),
-            hint_text=I18n.get("agent_research_composer_hint"),
-            multiline=True,
-            min_lines=1,
-            max_lines=4,
-            text_size=AppStyles.FONT_SIZE_BODY_SM,
-            disabled=not state.composer_available or state.composer_pending,
-            on_change=lambda e: on_composer_text(e.control.value or ""),
-        )
-    )
+    rows.append(_build_composer_input(state, on_composer_text=on_composer_text, on_send=on_send))
     preflight = build_preflight_card(state, on_confirm=on_confirm_preflight, on_cancel=on_cancel_preflight)
     if preflight is not None:
         rows.append(preflight)

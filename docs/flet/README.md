@@ -77,7 +77,8 @@ def MetricTile(label: str, value: str, on_select=None) -> ft.Container:
 条件触发：
 
 - 使用不熟悉的 Flet API：[mcp-usage.md](./mcp-usage.md)
-- 组件需按实时尺寸自适应：[v1-api-constraints.md](./v1-api-constraints.md) 的响应式契约（控件级尺寸用 `ft.use_page_size(selector)`，禁止手写 `page.on_resize` 链式挂载，见该节）
+- 组件需按实时尺寸/断点自适应：[v1-api-constraints.md](./v1-api-constraints.md) 的响应式契约（`ResponsiveRow` 优先；需要 Python 侧断点状态时统一用 `ft.use_page_size(selector)`，禁止手写 `page.on_resize` 链式挂载，见该节）
+- 涉及数据表格（吸顶表头 / 双向滚动 / 冻结列 / 空态）：核心 `ft.DataTable(scroll=...)` + `DataColumn(size=/width=)` + `empty=` 契约见 [project-differences.md §4.12](./project-differences.md#412-原生-ftdatatable-表格适配层datatable2table)
 
 ### 修改布局或响应式
 

@@ -25,7 +25,7 @@ V1 引入的 breaking changes 已通过 `pyright` 与运行期 TypeError/Attribu
 | # | 类别 | V0（禁止） | V1（必须） | 检测方式 |
 |---|------|----------|----------|---------|
 | 1 | 应用入口 | `ft.app(target=main)` | `ft.run(main=main)` | 运行期 |
-| 2 | 窗口 resize | `page.on_resized = ...` | `page.on_resize = ...` | 运行期（静默失效） |
+| 2 | 窗口 resize | `page.on_resized = ...` | `page.on_resize = ...`（仅 V0→V1 迁移旧代码参考；声明式组件内改用 `ft.use_page_size(selector)`） | 运行期（静默失效） |
 | 3 | 对话框显示（V0→V1 迁移入口） | `page.open(x)` / `page.dialog = x` | `page.show_dialog(x)`（仅 V0→V1 迁移参考，**声明式组件内禁用**，改用 `ft.use_dialog()`） | AttributeError |
 | 4 | 对话框关闭（V0→V1 迁移入口） | `page.close(x)` | `page.pop_dialog()`（仅 V0→V1 迁移参考，**声明式组件内禁用**，改用 `ft.use_dialog()`） | AttributeError |
 | 5 | FilePicker | `FilePicker(on_result=...)` + `overlay.append` | `page.services.append(picker)` + `await picker.pick_files()` | 运行期 |
@@ -77,6 +77,11 @@ V1 系列内的 minor 升级同样带破坏性变更，且多数为**静默回�
 | Dialog 管理 | `ft.use_dialog(dialog)` | 声明式组件内唯一契约；自动挂载/卸载到 page overlay（由 `use_state(open)` 控制显隐） |
 | ViewModel 消费 | `use_viewmodel(factory=...)` 或 `use_viewmodel(vm=...)` | 唯一桥接 hook；`factory` 与 `vm` 互斥，详见 [MVVM 表现层](../patterns/mvvm.md) 与 [ui/hooks.py](../../ui/hooks.py) |
 | Dropdown 事件 | `Dropdown(on_select=...)` | 声明式组件内事件契约（与 V0→V1 迁移表第 13 项一致） |
+| 视口断点 | `ft.use_page_size(selector)` | 需要 Python 侧断点状态时唯一入口：必须传 `selector` 离散化（如 `lambda size: float(size.width or 0)`），禁止无 selector 逐像素重渲染；多组件并存、卸载自动退订。**新代码禁止**手写 `page.on_resize` 链式挂载（见 [§4 响应式](#4-i18n--响应式声明式实现)） |
+| 滚动表格 | `ft.DataTable(scroll=ft.ScrollMode.AUTO, fixed_top_rows=1, min_content_width=..., data_row_min_height=H, data_row_max_height=H)` + `ft.DataColumn(width=/size=)` + `empty=` | 吸顶表头 / 双向滚动 / 空态保留列结构的唯一形态；`scroll` 必须处于有界高度容器（`expand=True` 或显式 `height=`），`DataColumn.size` 与吸顶仅在 `scroll` 非空时生效；不再使用独立包 `flet-datatable2`（契约见 [project-differences.md §4.12](./project-differences.md#412-原生-ftdatatable-表格适配层datatable2table)） |
+| 分段选择 | `ft.SegmentedButton(selected={...})` | `selected` 为严格 `set[str]`；读取用 `next(iter(selected))`，空集合（取消选择）忽略；见 [project-differences.md §4.13](./project-differences.md#413-segmentedbutton-的-selected-为-setstr12-收窄) |
+| 键盘快捷键 | `ft.KeyboardKey` 枚举匹配 | 快捷键与键盘事件统一用枚举值（`DIGIT_1`..`DIGIT_7` / `NUMPAD_1`..`NUMPAD_7` / `F`），禁止手拼 `"Digit"` / `"Numpad"` 前缀字符串（小键盘键名含空格，手拼易漏匹配） |
+| 表单交互 | `TextField(multiline=True, shift_enter=True, on_submit=...)`；`await ctrl.clear()` / `blur()`；纵向 `STRETCH` 内 `Dropdown` 省略 `width` | 对话输入 Enter 提交 / Shift+Enter 换行（IME 组合态安全），提交门控见 `research_observer_composer._build_composer_input`；非受控清空/失焦用原生协程方法，禁止递增 `key` 销毁重建；纵向表单由 Flutter 撑满，不再估宽（`AppStyles.calc_dropdown_width` 仅用于横向工具栏） |
 | use_effect cleanup | `ft.use_effect(setup, dependencies=[...], cleanup=fn)` | cleanup 通过显式 `cleanup=` 参数传入（项目约定：不用 setup 返回值，统一用 `cleanup=` 参数）。锁定版本 `use_effect` 每次渲染重写 `hook.cleanup`；setup 返回值自 Flet 1.1 起单独存放、不被清空，但项目不依赖该行为（详见 [§3](#3-use_state--use_effect-api)） |
 | page 引用 | `ft.context.page` 或事件 `e.page` | 不直接赋值 `self.page = page`（`PageRefMixin` 已删除） |
 
@@ -157,7 +162,7 @@ def MetricCard(label: str):
   - **不手动订阅**：声明式组件内禁止调用 `I18n.subscribe()` / `I18n.unsubscribe()` / `refresh_locale`。locale 由 View 层独立状态源（通常在根组件由 `use_state` 持有，通过 props/context 下发）驱动重渲染。
   - **VM 不感知 locale**：ViewModel state 不含 locale 字段；VM 只产出 i18n key 与 params（封装为 `Message(key, params)`），View 渲染时按当前 locale 解析：`I18n.get(msg.key, **msg.params)`。
   - **唯一 canonical 示例**见 [§5 ViewModel 消费](#5-viewmodel-消费mvvm-桥接) 中的 `ScreenerView`（`state.status_message` 为 `Message | None`，View 渲染时调用 `I18n.get(state.status_message.key, **state.status_message.params)`，None 时渲染空字符串）。
-- **响应式**：视图栅格经 `ResponsiveRow` + `AppStyles.COL_*` 预置配置统一消费（沿用 Flet 默认断点），客户端断点驱动布局。**不再**实现 `handle_resize` 鸭子分发。需要控件级实时尺寸的组件统一用 `ft.use_page_size(selector)`（Flet 1.2 起提供，声明式尺寸 hook：内部经 `page._add_resize_listener` 订阅，多组件可并存，卸载时自动退订；传 `selector` 时仅当映射值变化才重渲染，如 `lambda size: float(size.width or 0)`）。**新代码禁止**再手写 `use_effect` + `page.on_resize` 链式挂载/恢复（单槽订阅，多组件会相互覆盖）；既有 `ui/app_layout.py` 与 `ui/views/settings_tabs/tier_api_panel.py` 已按此迁移。渲染期不能改状态：依赖尺寸的收拢/收起等副作用须放进 `use_effect(..., dependencies=[width])`。
+- **响应式**：视图栅格经 `ResponsiveRow` + `AppStyles.COL_*` 预置配置统一消费（沿用 Flet 默认断点），客户端断点驱动布局。**不再**实现 `handle_resize` 鸭子分发。需要控件级实时尺寸的组件统一用 `ft.use_page_size(selector)`（Flet 1.2 起提供，声明式尺寸 hook：内部经 `page._add_resize_listener` 订阅，多组件可并存，卸载时自动退订；**必须传 `selector`** 离散化断点，仅当映射值变化才重渲染，如 `lambda size: float(size.width or 0)`，禁止无 selector 逐像素重渲染）。**新代码禁止**再手写 `use_effect` + `page.on_resize` 链式挂载/恢复（单槽订阅，多组件会相互覆盖）；既有 `ui/app_layout.py` 与 `ui/views/settings_tabs/tier_api_panel.py` 已按此迁移。渲染期不能改状态：依赖尺寸的收拢/收起等副作用须放进 `use_effect(..., dependencies=[width])`。
 - **下拉刷新**：options 由 state 派生，`use_state` 触发重建即自动绕过 V1 `Prop.__set__` 值相等优化。`refresh_dropdown_options()` 工具函数已在 Phase R.4.1 删除（声明式下不再需要）。
 
 ### 5. ViewModel 消费（MVVM 桥接）

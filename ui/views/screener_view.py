@@ -750,6 +750,8 @@ def build_param_control(
             text_size=AppStyles.FONT_SIZE_BODY,
             content_padding=ft.Padding.symmetric(horizontal=10, vertical=8),
             width=AppStyles.CONTROL_WIDTH_MD,
+            # Flet 1.2 #7206: 数值参数表单内 ↑/↓ 切换焦点，连续微调多个阈值不必离开键盘
+            move_focus_on_up_down_keys=True,
             # UX-09 MINOR-07: 越界/非法输入 inline 错误 (Message → 当前 locale), 并禁用运行按钮
             error=_render_status_message(param_error) or None,
             on_change=lambda e, n=p_name: on_update(n, _parse_num(e.control.value if e and e.control else "")),

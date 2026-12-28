@@ -3345,7 +3345,7 @@
     "wizard_step_model_substep_3": "Scenarios & Review",
     "agent_research_composer": "Start research",
     "agent_research_composer_label": "First question",
-    "agent_research_composer_hint": "Describe what to research; discuss/plan never start data retrieval automatically",
+    "agent_research_composer_hint": "Enter to send, Shift+Enter for newline; discuss/plan never start data retrieval automatically",
     "agent_research_composer_unavailable": "First-question intake is not wired: send becomes available once the agent runtime is ready.",
     "agent_research_mode_discuss": "Discuss",
     "agent_research_mode_plan": "Plan",

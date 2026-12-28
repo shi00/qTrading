@@ -2812,6 +2812,15 @@ class TestBuildParamControl:
         number_fields = [tf for tf in text_fields if tf.keyboard_type == ft.KeyboardType.NUMBER]
         assert len(number_fields) >= 1
 
+    def test_number_param_enables_up_down_focus_move(self, screener_view_with_params_env) -> None:
+        """Flet 1.2 #7206：策略数值参数框启用 ↑/↓ 切焦点，支持键盘连续微调阈值。"""
+        env = screener_view_with_params_env
+        text_fields = [c for c in _walk_all_controls(env["result"]) if isinstance(c, ft.TextField)]
+        number_fields = [tf for tf in text_fields if tf.keyboard_type == ft.KeyboardType.NUMBER]
+        param_fields = [tf for tf in number_fields if "num_label" in str(tf.label)]
+        assert param_fields, "参数面板应渲染 num_label 数值输入框"
+        assert all(tf.move_focus_on_up_down_keys is True for tf in param_fields)
+
     def test_dropdown_param_rendered(self, screener_view_with_params_env) -> None:
         """type=dropdown → ft.Dropdown 渲染."""
         env = screener_view_with_params_env

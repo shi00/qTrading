@@ -159,6 +159,26 @@ def _parse_navigate_message(message: str) -> tuple[str, str | None]:
 SHORTCUT_TAB_PREFIX = "tab:"  # "tab:<n>": 切换到导航栏第 n 项 (1-based)
 SHORTCUT_FOCUS_NAV = "focus_nav"  # 聚焦导航栏切换按钮
 
+# 快捷键按键 → 导航栏 0-based 索引。键统一取官方 ``ft.KeyboardKey`` 枚举值
+# （``DIGIT_1``..``DIGIT_7`` / ``NUMPAD_1``..``NUMPAD_7``），不手拼 "Digit"/"Numpad" 前缀；
+# 枚举为 str 派生，可直接用事件原始键名（如 "1" / "Numpad 1"）命中。
+_TAB_SHORTCUT_KEYS: dict[str, int] = {
+    ft.KeyboardKey.DIGIT_1: 0,
+    ft.KeyboardKey.DIGIT_2: 1,
+    ft.KeyboardKey.DIGIT_3: 2,
+    ft.KeyboardKey.DIGIT_4: 3,
+    ft.KeyboardKey.DIGIT_5: 4,
+    ft.KeyboardKey.DIGIT_6: 5,
+    ft.KeyboardKey.DIGIT_7: 6,
+    ft.KeyboardKey.NUMPAD_1: 0,
+    ft.KeyboardKey.NUMPAD_2: 1,
+    ft.KeyboardKey.NUMPAD_3: 2,
+    ft.KeyboardKey.NUMPAD_4: 3,
+    ft.KeyboardKey.NUMPAD_5: 4,
+    ft.KeyboardKey.NUMPAD_6: 5,
+    ft.KeyboardKey.NUMPAD_7: 6,
+}
+
 
 def _normalize_shortcut_key(key: str | None) -> str:
     """归一化按键标签, 容忍跨平台键名变体 (纯函数)。
@@ -200,13 +220,10 @@ def _resolve_shortcut(event: ft.KeyboardEvent) -> str | None:
     key = _normalize_shortcut_key(event.key)
     if not key:
         return None
-    if len(key) == 1 and key.isdigit():
-        position = int(key)
-        if 1 <= position <= len(NavTabs):
-            # position 为 1-based 导航序号; 动作携带 0-based 索引 (= NavigationRail selected_index)
-            return f"{SHORTCUT_TAB_PREFIX}{position - 1}"
-        return None
-    if key == "F":
+    if (tab_index := _TAB_SHORTCUT_KEYS.get(key)) is not None and tab_index < len(NavTabs):
+        # tab_index 为 0-based 导航序号 (= NavigationRail selected_index)
+        return f"{SHORTCUT_TAB_PREFIX}{tab_index}"
+    if key == ft.KeyboardKey.F:
         return SHORTCUT_FOCUS_NAV
     return None
 

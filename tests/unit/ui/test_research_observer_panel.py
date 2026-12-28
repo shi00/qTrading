@@ -131,6 +131,118 @@ def test_composer_renders_three_modes_and_send_button() -> None:
     assert isinstance(send_row.controls[0], ft.FilledButton)
 
 
+def _submit_composer(field: ft.TextField, value: str) -> None:
+    """以最小事件替身触发 Composer 的 ``on_submit``。
+
+    ``TextField.on_submit`` 声明为事件处理器类型，运行期只读 ``e.control.value``；
+    此处用 cast 收窄签名后传入 SimpleNamespace 替身，避免伪造完整 ControlEvent。
+    """
+
+    from collections.abc import Callable
+    from types import SimpleNamespace
+    from typing import Any, cast
+
+    handler = cast("Callable[[Any], None] | None", field.on_submit)
+    assert callable(handler), "Composer 输入框必须挂载 on_submit"
+    handler(SimpleNamespace(control=SimpleNamespace(value=value)))
+
+
+def test_composer_input_enables_ime_safe_enter_submit() -> None:
+    """1.2 起启用 shift_enter=True + on_submit（IME 组合态 Enter 安全）。"""
+
+    state = ResearchObserverState(available=True, composer_available=True, composer_text="研究银行股")
+
+    control = _build_composer(
+        state,
+        on_composer_text=_noop_text,
+        on_composer_mode=_noop_mode,
+        on_send=_noop,
+    )
+    rows = control.content.controls
+    field = next(row for row in rows if isinstance(row, ft.TextField))
+    assert field.shift_enter is True
+    assert callable(field.on_submit)
+
+
+def test_composer_submit_syncs_leading_tail_text_then_sends() -> None:
+    """Enter 提交优先取事件控件最新值（尾字竞态）并在非空时发送。"""
+
+    state = ResearchObserverState(available=True, composer_available=True, composer_text="研究")
+    calls: list[str] = []
+
+    control = _build_composer(
+        state,
+        on_composer_text=calls.append,
+        on_composer_mode=_noop_mode,
+        on_send=lambda: calls.append("send"),
+    )
+    field = next(row for row in control.content.controls if isinstance(row, ft.TextField))
+    _submit_composer(field, "研究银行股")
+
+    assert calls == ["研究银行股", "send"], "应先用事件最新值同步草稿，再发送一次"
+
+
+def test_composer_submit_blocks_blank_text() -> None:
+    """纯空白 Enter 不发送，也不误同步出额外草稿。"""
+
+    state = ResearchObserverState(available=True, composer_available=True, composer_text="   ")
+    calls: list[str] = []
+
+    control = _build_composer(
+        state,
+        on_composer_text=calls.append,
+        on_composer_mode=_noop_mode,
+        on_send=lambda: calls.append("send"),
+    )
+    field = next(row for row in control.content.controls if isinstance(row, ft.TextField))
+    _submit_composer(field, "   ")
+
+    assert calls == []
+
+
+def test_composer_submit_blocked_while_preflight_pending() -> None:
+    """出站预检待确认期间，Enter 不得绕过预检直接重发。"""
+
+    state = ResearchObserverState(
+        available=True,
+        composer_available=True,
+        composer_text="研究银行股",
+        preflight_pending=True,
+    )
+    calls: list[str] = []
+
+    control = _build_composer(
+        state,
+        on_composer_text=calls.append,
+        on_composer_mode=_noop_mode,
+        on_send=lambda: calls.append("send"),
+    )
+    field = next(row for row in control.content.controls if isinstance(row, ft.TextField))
+    _submit_composer(field, "研究银行股")
+
+    assert calls == []
+
+
+def test_composer_submit_blocked_while_pending_or_unavailable() -> None:
+    """发送中 / 入口未接线时 Enter 无效（disabled 之外再加一层提交门控）。"""
+
+    from functools import partial
+
+    for overrides in ({"composer_available": True, "composer_pending": True}, {"composer_available": False}):
+        state = ResearchObserverState(available=True, composer_text="x", **overrides)
+        calls: list[str] = []
+
+        control = _build_composer(
+            state,
+            on_composer_text=calls.append,
+            on_composer_mode=_noop_mode,
+            on_send=partial(calls.append, "send"),
+        )
+        field = next(row for row in control.content.controls if isinstance(row, ft.TextField))
+        _submit_composer(field, "x")
+        assert calls == [], f"overrides={overrides} 时 Enter 不应发送"
+
+
 def test_composer_renders_mcp_scope_checkboxes_and_error() -> None:
     toggled: list[str] = []
     state = ResearchObserverState(

@@ -3345,7 +3345,7 @@
     "wizard_step_model_substep_3": "场景与检查",
     "agent_research_composer": "开始研究",
     "agent_research_composer_label": "首问",
-    "agent_research_composer_hint": "描述你要研究的问题；讨论/计划不会自动启动取数",
+    "agent_research_composer_hint": "描述你要研究的问题；Enter 发送，Shift+Enter 换行；讨论/计划不会自动启动取数",
     "agent_research_composer_unavailable": "首问入口未接线：需要 Agent 运行时就绪后才可发送。",
     "agent_research_mode_discuss": "讨论",
     "agent_research_mode_plan": "计划",
