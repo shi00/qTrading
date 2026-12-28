@@ -84,7 +84,9 @@ class ViewModelNotifier[T]:
     def subscribe(self, callback: Callable[[T], None]) -> Callable[[], None]:
         """订阅 state 变化，返回退订函数。
 
-        每次 subscribe 刷新 _owner_tid + 尝试捕获 loop（Skeptic P1 #8）。
+        尝试捕获 loop，并在「尚未绑定 loop（首次捕获或纯同步无 loop 单测）」或
+        「订阅线程即已绑定 loop 线程」时刷新 `_owner_tid`（D09-01：不再无条件覆写，
+        否则后台线程 subscribe 会把自身 tid 伪装成 owner tid）。
         谁在锁内置换走 pending 队列，谁就负责 flush（D09-09）——即使本次并未
         首次捕获 loop（`_main_loop` 已由并发 subscribe / get_loop_or_none 设置），
         缓冲通知也不会被静默丢弃。
@@ -92,7 +94,6 @@ class ViewModelNotifier[T]:
         with self._subscribers_lock:
             self._subscribers.append(callback)
 
-        self._owner_tid = threading.get_ident()
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -107,6 +108,12 @@ class ViewModelNotifier[T]:
         with self._shutdown_lock:
             if loop is not None and self._main_loop is None and not self._disposed:
                 self._main_loop = loop
+            # D09-01：`_owner_tid` 只在「尚未绑定 loop（首次捕获 / 纯同步无 loop 单测）」
+            # 或「订阅线程就是已绑定 loop 线程」时刷新。旧实现在锁外无条件覆写，会让
+            # 后台线程把自身 tid 伪装成 owner tid，后续通知被误判为同线程 fast-path，
+            # 直接在后台线程回调 Flet 订阅者（跨线程 set_state）。
+            if not self._disposed and (self._main_loop is None or loop is self._main_loop):
+                self._owner_tid = threading.get_ident()
             if self._main_loop is not None and not self._disposed:
                 with self._subscribers_lock:
                     if self._pending_notifications:
@@ -328,7 +335,13 @@ class ViewModelNotifier[T]:
         self._on_after_dispose(subs_snapshot, pending_snapshot, captured_loop)
 
     def get_loop_or_none(self) -> asyncio.AbstractEventLoop | None:
-        """Lazy loop capture getter（宿主创建 task 场景统一入口）。"""
+        """Lazy loop capture getter（宿主创建 task 场景统一入口）。
+
+        pending 缓冲通知的 flush 在 ``_shutdown_lock`` 内只置换 deque 并快照
+        ``(loop, owner_tid)``，锁外再分发（D09-01）：订阅者回调可重入
+        ``_set_state`` / ``update_state`` / ``dispose`` / ``subscribe``，它们都取
+        同一非重入 ``_shutdown_lock``，持锁回调会与其同线程自死锁。
+        """
         if self._disposed:
             return None
         maybe_loop = self._main_loop
@@ -339,6 +352,8 @@ class ViewModelNotifier[T]:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return None
+        pending_to_flush: deque | None = None
+        flush_tid = -1
         if self._main_loop is None and not self._disposed:
             with self._shutdown_lock:
                 if self._main_loop is None and not self._disposed:
@@ -346,11 +361,16 @@ class ViewModelNotifier[T]:
                     self._owner_tid = threading.get_ident()
                     if self._pending_notifications:
                         with self._subscribers_lock:
-                            pending = self._pending_notifications
+                            pending_to_flush = self._pending_notifications
                             self._pending_notifications = deque(maxlen=_MAX_PENDING)
-                        # flush 透传缓冲项原始 seq（CON-03 P1-1）
-                        for s, st, seq in pending:
-                            self._dispatch_notification_impl(s, st, loop, self._owner_tid, seq)
+                        # owner_tid 在锁内快照，避免并发 dispose 清零后取到不一致参数
+                        flush_tid = self._owner_tid
+
+        if pending_to_flush is not None:
+            # flush 透传缓冲项原始 seq（CON-03 P1-1），避免重分配更高序号压制新通知；
+            # 锁外分发，规避持锁回调引发的重入自死锁（D09-01）。
+            for s, st, seq in pending_to_flush:
+                self._dispatch_notification_impl(s, st, loop, flush_tid, seq)
         return loop
 
     @property
