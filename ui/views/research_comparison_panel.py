@@ -367,15 +367,42 @@ def _build_table(
     on_retry_lane: Callable[[str], None],
 ) -> ft.Control:
     columns = [
-        ft.DataColumn(label=ft.Text(I18n.get("agent_comparison_column_lane"), size=AppStyles.FONT_SIZE_CAPTION)),
-        ft.DataColumn(label=ft.Text(I18n.get("agent_comparison_column_status"), size=AppStyles.FONT_SIZE_CAPTION)),
-        ft.DataColumn(label=ft.Text(I18n.get("agent_comparison_column_summary"), size=AppStyles.FONT_SIZE_CAPTION)),
-        ft.DataColumn(label=ft.Text(I18n.get("agent_comparison_column_key_points"), size=AppStyles.FONT_SIZE_CAPTION)),
-        ft.DataColumn(label=ft.Text(I18n.get("agent_comparison_column_missing"), size=AppStyles.FONT_SIZE_CAPTION)),
-        ft.DataColumn(label=ft.Text(I18n.get("agent_comparison_column_cost"), size=AppStyles.FONT_SIZE_CAPTION)),
-        ft.DataColumn(label=ft.Text(I18n.get("agent_comparison_column_duration"), size=AppStyles.FONT_SIZE_CAPTION)),
-        ft.DataColumn(label=ft.Text(I18n.get("agent_comparison_column_impact"), size=AppStyles.FONT_SIZE_CAPTION)),
-        ft.DataColumn(label=ft.Text(I18n.get("agent_comparison_column_action"), size=AppStyles.FONT_SIZE_CAPTION)),
+        ft.DataColumn(
+            label=ft.Text(I18n.get("agent_comparison_column_lane"), size=AppStyles.FONT_SIZE_CAPTION),
+            size=ft.DataColumnSize.L,
+        ),
+        ft.DataColumn(
+            label=ft.Text(I18n.get("agent_comparison_column_status"), size=AppStyles.FONT_SIZE_CAPTION),
+            size=ft.DataColumnSize.S,
+        ),
+        ft.DataColumn(
+            label=ft.Text(I18n.get("agent_comparison_column_summary"), size=AppStyles.FONT_SIZE_CAPTION),
+            size=ft.DataColumnSize.L,
+        ),
+        ft.DataColumn(
+            label=ft.Text(I18n.get("agent_comparison_column_key_points"), size=AppStyles.FONT_SIZE_CAPTION),
+            size=ft.DataColumnSize.L,
+        ),
+        ft.DataColumn(
+            label=ft.Text(I18n.get("agent_comparison_column_missing"), size=AppStyles.FONT_SIZE_CAPTION),
+            size=ft.DataColumnSize.L,
+        ),
+        ft.DataColumn(
+            label=ft.Text(I18n.get("agent_comparison_column_cost"), size=AppStyles.FONT_SIZE_CAPTION),
+            size=ft.DataColumnSize.S,
+        ),
+        ft.DataColumn(
+            label=ft.Text(I18n.get("agent_comparison_column_duration"), size=AppStyles.FONT_SIZE_CAPTION),
+            size=ft.DataColumnSize.S,
+        ),
+        ft.DataColumn(
+            label=ft.Text(I18n.get("agent_comparison_column_impact"), size=AppStyles.FONT_SIZE_CAPTION),
+            size=ft.DataColumnSize.S,
+        ),
+        ft.DataColumn(
+            label=ft.Text(I18n.get("agent_comparison_column_action"), size=AppStyles.FONT_SIZE_CAPTION),
+            width=120,
+        ),
     ]
     rows: list[ft.DataRow] = []
     unknown = I18n.get("agent_comparison_value_unknown")
@@ -419,9 +446,26 @@ def _build_table(
                 ]
             )
         )
-    return ft.Row(
-        [ft.DataTable(columns=columns, rows=rows, column_spacing=AppStyles.SPACING_MD)],
-        scroll=ft.ScrollMode.AUTO,
+    # 1.2 起滚动引擎并入核心 ft.DataTable：scroll/吸顶需有界高度容器；空态用 empty=
+    # 保留列结构（不再由外层 Row 承担横向滚动，避免双层滚动叠加）。
+    return ft.Container(
+        height=320,
+        content=ft.DataTable(
+            columns=columns,
+            rows=rows,
+            empty=ft.Container(
+                content=ft.Text(
+                    I18n.get("agent_comparison_no_lanes"),
+                    size=AppStyles.FONT_SIZE_CAPTION,
+                    color=AppColors.TEXT_SECONDARY,
+                ),
+                alignment=ft.Alignment.CENTER,
+            ),
+            scroll=ft.ScrollMode.AUTO,
+            fixed_top_rows=1,
+            min_content_width=960,
+            column_spacing=AppStyles.SPACING_MD,
+        ),
     )
 
 
@@ -519,18 +563,18 @@ def ResearchComparisonPanel(
                 )
             )
         rows.append(ft.Row(view_row, spacing=AppStyles.SPACING_XS, wrap=True))
-        if state.lanes:
-            if state.view_mode == VIEW_TABLE:
-                rows.append(_build_table(state, on_retry_lane=on_retry_lane))
-            else:
-                rows.append(
-                    _build_side_by_side(
-                        state,
-                        on_retry_lane=on_retry_lane,
-                        on_expand_body=on_expand_body,
-                        on_collapse_body=on_collapse_body,
-                    )
+        if state.view_mode == VIEW_TABLE:
+            # 表格模式恒定渲染表格：空通道由 table.empty 承载，避免空/非空切换控件树。
+            rows.append(_build_table(state, on_retry_lane=on_retry_lane))
+        elif state.lanes:
+            rows.append(
+                _build_side_by_side(
+                    state,
+                    on_retry_lane=on_retry_lane,
+                    on_expand_body=on_expand_body,
+                    on_collapse_body=on_collapse_body,
                 )
+            )
         rows.append(_build_actions(state, on_refresh=on_refresh, on_stop=on_stop, on_mcp_disconnect=on_mcp_disconnect))
     else:
         rows.append(_caption(I18n.get("agent_comparison_no_group")))

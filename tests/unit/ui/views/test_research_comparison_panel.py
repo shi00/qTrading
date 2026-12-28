@@ -182,6 +182,8 @@ def _walk(control: Any) -> Iterator[Any]:
             yield from _walk(column)
         for row in control.rows:
             yield from _walk(row)
+        if control.empty is not None:
+            yield from _walk(control.empty)
     elif isinstance(control, ft.DataColumn):
         label = control.label
         if label is not None:
@@ -235,6 +237,32 @@ def test_table_mode_renders_data_table() -> None:
     assert len(tables) == 1
     assert len(tables[0].rows) == 2
     assert len(tables[0].columns) == 9
+
+
+def test_table_mode_uses_core_scroll_contract() -> None:
+    """核心 DataTable 滚动契约：AUTO + 吸顶 + 内容最小宽度 + 有界高度容器。"""
+
+    control = _render(_state(view_mode=VIEW_TABLE))
+
+    table = [node for node in _walk(control) if isinstance(node, ft.DataTable)][0]
+    assert table.scroll == ft.ScrollMode.AUTO
+    assert table.fixed_top_rows == 1
+    assert table.min_content_width == 960
+    assert any(
+        isinstance(node, ft.Container) and node.height == 320 and node.content is table for node in _walk(control)
+    )
+
+
+def test_table_mode_empty_lanes_keeps_table_with_empty_slot() -> None:
+    """空通道保留列结构：empty= 承载空态，不整块切换控件树。"""
+
+    control = _render(_state(view_mode=VIEW_TABLE, lanes=()))
+
+    table = [node for node in _walk(control) if isinstance(node, ft.DataTable)][0]
+    assert table.rows == []
+    assert isinstance(table.empty, ft.Container)
+    assert isinstance(table.empty.content, ft.Text)
+    assert table.empty.content.value == "agent_comparison_no_lanes"
 
 
 def test_side_by_side_renders_lane_conclusion_and_gaps() -> None:
