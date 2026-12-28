@@ -18,6 +18,9 @@ Flet 版本升级时，按以下清单逐项验证。每项验证结果建议记
 - [ ] `DialogControl` 子类清单（`AlertDialog`/`DatePicker`/`TimePicker`/`SnackBar`/`Banner`/`BottomSheet`）
 - [ ] V0→V1 迁移 API 表全部 21 项（见 [v1-api-constraints.md §V0→V1 迁移 API 表](./v1-api-constraints.md#v0v1-迁移-api-表)）
 - [ ] `flet-mcp` 可用性验证（`venv/Scripts/python.exe -c "from flet_mcp import mcp; mcp.run()"` 能启动，见 [mcp-usage.md](./mcp-usage.md)）；flet-mcp 版本与 flet 主包版本对齐
+- [ ] 表格滚动契约（核心 `ft.DataTable`）：`scroll=ft.ScrollMode.AUTO` 必须处于有界高度容器（`expand=True`）；行高用双段 `data_row_min_height` / `data_row_max_height`；内容宽度用 `min_content_width` 而非 `min_width`；`build_rows_on_demand` 在 E2E 模式下关闭（见 [project-differences.md §4.12](./project-differences.md#412-原生-ftdatatable-表格适配层datatable2table)）
+- [ ] `ft.SegmentedButton.selected` 为 `set[str]`：构造传集合、事件兜底默认 `set()`（见 [project-differences.md §4.13](./project-differences.md#413-segmentedbutton-的-selected-为-setstr12-收窄)）
+- [ ] 独立 Flet 子包清单与 `pyproject.toml` 一致：升级可能弃用并移除独立子包（`flet-datatable2` 自 1.2 起弃用移除），须同步 `AStockScreener.spec` 的 `hiddenimports` / `collect_data_files` 与 `scripts/verify_versions.py` 的锁步包清单
 
 ### 1.1 版本一致性：`flet-web` 硬编码 pin 同步（必查）
 
@@ -35,8 +38,10 @@ Flet 版本升级时，按以下清单逐项验证。每项验证结果建议记
 - [ ] **`fastapi` 上界已解除（2026-11-06）**：CI 5 处 `uv pip install --system flet-web==` 不再追加 `"fastapi<0.145"`，`pyproject.toml` 已删除同款上界；依据为 fastapi 0.144 / 0.145 / 0.162 三组全量 E2E 全绿
   - 检查命令：`grep -n 'flet-web==\|fastapi<' .github/workflows/ci_cd.yml .github/workflows/flet-nightly.yml pyproject.toml`（应仅命中 `flet-web==`，无 `fastapi<`）
   - 重新引入上界的条件：后续任一 fastapi 版本导致 `flet_web` 启动失败（E2E setup ERROR / TypeError），需在同 PR 内恢复约束并记录取证
+- [ ] **锁步包清单一致性**：`python scripts/verify_versions.py --check-installed` 退出码 0（比对 `pyproject.toml` 锁步包与已安装版本；当前锁步为 `flet` / `flet-desktop` / `flet-charts` / `flet-code-editor` 四包 + `flet-mcp`，缺装或版本漂移即失败）
+  - 仅在需要显式自检时运行（默认不并入 pre-commit，避免拖慢版本一致性 hook）；锁定包清单以 `pyproject.toml` 为准
 
-> 升级后已按本清单复核（日期 2026-11-29）。
+> 升级后已按本清单复核（日期 2026-12-28；1.2 升级批次）。
 
 ## 2. 兼容性测试与文档检查
 
@@ -121,15 +126,17 @@ python scripts/sync_e2e_fonts.py --force
 
 > 排查指南：E2E 启动卡死且日志显示 `canvases: 0` 或 `webglContexts=0`，通常是 CanvasKit 资源未命中本地缓存。检查 `tests/e2e/mock_assets/canvaskit/` 目录结构是否与新版本 `site-packages/flet_web/web/canvaskit/` 一致。
 
-### 3.6 RiveNative 资源验证（Flet V1 系列）
+### 3.6 RiveNative 资源验证（Flet V1 系列；1.2 起已无引用）
 
-> 背景：当前锁定的 Flet V1 系列的 `main.dart.js` 硬编码了 `@rive-app/flutter-native-wasm` CDN 依赖（`rive_native.js` / `rive_native.wasm`）。该请求被 E2E 拦截器 abort 后会阻塞 Flutter 引擎初始化。E2E 需预先缓存 RiveNative 资源到 `tests/e2e/mock_assets/rive/`，拦截器按 `@rive-app/flutter-native-wasm` 关键字匹配并从本地 `rive/<subdir>/<filename>` 提供。
+> 背景：Flet V1 系列早期版本的 `main.dart.js` 硬编码了 `@rive-app/flutter-native-wasm` CDN 依赖（`rive_native.js` / `rive_native.wasm`），该请求被 E2E 拦截器 abort 后会阻塞 Flutter 引擎初始化，故曾需要预先缓存 RiveNative 资源到 `tests/e2e/mock_assets/rive/` 并按关键字拦截。
+>
+> **1.2 起结论**：`main.dart.js` 实测已无 `@rive-app/flutter-native-wasm` 外链（命中数 0），上游改由应用自身服务器提供该资源；因此 `tests/e2e/mock_assets/rive/` 已删除，[tests/e2e/conftest.py](../../tests/e2e/conftest.py) 的 Rive 拦截分支已移除，资产清单 `MANAGED_TREES` 收敛为 `("canvaskit",)`，`manifest.json` 的 `sources` / `licenses` 去掉了 rive 条目。
 
 **升级 Flet 时需验证**：
 
 - [ ] **检查 `main.dart.js` 是否仍引用 `@rive-app/flutter-native-wasm`**：`grep -c "rive-app/flutter-native-wasm" <site-packages>/flet_web/web/main.dart.js`
-- [ ] **若仍引用**：确认 `tests/e2e/mock_assets/rive/wasm/` 与 `tests/e2e/mock_assets/rive/wasm_compatibility/` 下有 `rive_native.{js,wasm}` 文件；若缺失，从 CDN 下载对应版本到本地
-- [ ] **若不再引用**：删除 `tests/e2e/mock_assets/rive/` 目录，并在 `intercept_external` 中移除 `@rive-app/flutter-native-wasm` 匹配分支
+- [ ] **若不再引用**（当前状态）：无需 Rive 本地缓存与拦截分支，保持 `MANAGED_TREES` 只含 `canvaskit`
+- [ ] **若重新引用**：恢复 `tests/e2e/mock_assets/rive/wasm/` 与 `rive/wasm_compatibility/` 下 `rive_native.{js,wasm}`，并在 `intercept_external` 恢复对应匹配分支、把 `rive` 重新纳入 `MANAGED_TREES` 与 manifest
 - [ ] **若新版本引用了其他 CDN 依赖**：在 `intercept_external` 中新增对应拦截分支，预先缓存资源到 `tests/e2e/mock_assets/`
 
 ### 3.7 COEP + PNA 死锁与浏览器启动参数（Flet V1 系列）

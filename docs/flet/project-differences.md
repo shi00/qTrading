@@ -9,7 +9,7 @@
 
 > Owner: UI 维护者
 > 复核触发器: Flet 依赖版本变化（pyproject.toml）、关键 API 变化、架构红线/边界变化或 ADR 决策（见 [../adr/](../adr/)）
-> 最后验证日期: 2026-11-29
+> 最后验证日期: 2026-12-28
 
 ---
 
@@ -246,16 +246,28 @@ return ft.Column(
 
 **已验证**：方案 D 在项目锁定 Flet 版本下 E2E 回归全绿（`test_screener_flow` / `test_data_explorer` / `test_screener_to_backtest`）。反例（Inner Column 误加 `expand=True` 曾导致主轴/交叉轴混淆，见 §4.8）。
 
-### 4.12 DataTable2 适配层（P3）
+### 4.12 原生 ft.DataTable 表格适配层（DataTable2Table）
 
-自研 `PaginatedTable` 已由 `ui/components/datatable2_table.py::DataTable2Table` 全面替换（公开参数契约保持不变）。适配层基于 `flet-datatable2`，其渲染语义与旧自研表不同，升级或改动表格时必须按下列契约核对：
+自研 `PaginatedTable` 由 `ui/components/datatable2_table.py::DataTable2Table` 承接（公开参数契约保持不变，调用点以 `DataTable2Table as PaginatedTable` 别名迁移）。Flet 1.2 起滚动表格引擎并入核心 `ft.DataTable(scroll=...)`，独立包 `flet-datatable2` 已弃用并从依赖移除；适配层的文件名与导出名保留历史命名，仅为兼容既有调用点与覆盖率基线键，**不再依赖该包**。升级或改动表格时必须按下列契约核对：
 
-- **行 anchor 落在首列 DataCell**：`DataRow2` 无整行 Control 包裹，行 anchor 只能包裹首列 `DataCell` 内容（bbox 为首列文本节点，点击仍命中行 `on_tap`）。
-- **hover 由 `DataRow2.color` 承载**：`flet-datatable2` 无行级 `on_hover` 回调，hover 高亮经 `DataRow2.color` 的 `ControlState.HOVERED` 状态色实现（行级 `color` 会覆盖表级 `data_row_color`，故斑马底色与 hover 色须同时在行级声明）。
-- **列宽拖拽把手渲染在 `DataColumn2.label` 内**：表头 label 结构为 `Container > Row[排序区, 6px 把手]`，把手 `exclude_from_semantics=True`，不生成额外语义节点污染 E2E selector。
+- **滚动模式必须处于有界高度容器**：开启 `scroll` 后行只在有界高度内构建；适配层以 `expand=True` 提供约束，父链 `expand` 断裂会出现「只有表头、无数据行」的空表（同 §4.8 的 expand 传递陷阱）。
+- **内容宽度用 `min_content_width`**：宽表内部滚动内容的最小宽度由 `min_content_width` 约束；误用 `LayoutControl.min_width` 只约束表格外框，列会被视口压缩并提前出现省略号。
+- **行高改为双段 `data_row_min_height` / `data_row_max_height`**：单一 `data_row_height` 在 1.2 被拆分，只设一段会让行高随内容浮动，斑马底色与 hover 状态色错位。
 - **sticky header 由 `fixed_top_rows=1` 原生实现**：不再自建 Header + BodyClip 分层。
-- **空列定义降级为空 Container**：空列的表在 Flutter 端不构成合法控件树（会让视图挂载失败），无列定义时必须返回空 `Container` 而非 `DataTable2`。
-- **`flet-datatable2` 与 `flet` 版本强绑定**：适配层依赖 `DataTable2` 的 V1 API 行为，`flet-datatable2` 必须与 `flet` 主包同版本锁定（版本一致性由 `scripts/verify_versions.py` 守护）。
+- **宽表冻结首列**：`fixed_left_columns` 需配合 `fixed_columns_color` / `fixed_corner_color` 与表体同色，否则水平滚动时首列与表头交角出现色差。
+- **`build_rows_on_demand` 在 E2E 下显式关闭**：按需构建让语义树中的行节点随视口动态增删，Playwright 定位不稳定；`is_e2e_mode()` 时全量构建，生产环境保持开启。
+- **列宽拖拽把手渲染在 `DataColumn.label` 内**：表头 label 结构为 `Container > Row[排序区, 6px 把手]`，把手 `exclude_from_semantics=True`，不生成额外语义节点污染 E2E selector；拖拽回调内禁止调用 `page.update()`（会取消手势，后续 update/end 丢失）。
+- **hover 由行级 `color` 状态色承载**：核心 `DataTable` 无行级 `on_hover` 回调，行级 `color` 会覆盖表级 `data_row_color`，故斑马底色与 hover 色须同时在行级声明（`ControlState.DEFAULT` / `ControlState.HOVERED` → `AppStyles.data_table_row`）。
+- **行 anchor 落在首列 DataCell**：`ft.DataRow` 无整行 Control 包裹，行 anchor 只能包裹首列 `DataCell` 内容（bbox 为首列文本节点，点击仍命中行 `on_tap`）。
+- **空列定义降级为空 Container**：无列定义的表在 Flutter 端不构成合法控件树（会让视图挂载失败），必须返回空 `Container` 而非 `DataTable`。
+
+### 4.13 SegmentedButton 的 selected 为 set[str]（1.2 收窄）
+
+Flet 1.2 起 `ft.SegmentedButton.selected` 及其事件回传值由 `list[str]` 收窄为 `set[str]`（上游视 `selected` 为可写集合字段，实例默认 `set()`）。项目内 `ui/views/screener_view.py` 的模式页签 / 分组页签按集合消费：
+
+- 构造时传集合（`selected={...}`），事件兜底默认值为 `set()` 而非 `[]`；
+- 取值统一 `next(iter(selected))` 取唯一元素；空集合（用户取消选择）直接忽略、保持当前状态；
+- 传 list 不会立即抛错但语义不一致（成员判定、相等断言、类型收窄均按集合），单测断言须用集合相等而非列表相等。
 
 ---
 

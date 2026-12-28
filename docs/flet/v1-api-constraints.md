@@ -52,6 +52,22 @@ V1 引入的 breaking changes 已通过 `pyright` 与运行期 TypeError/Attribu
 
 > **第 3、4 项 Dialog 迁移入口**：`page.show_dialog()` / `page.pop_dialog()` 是 V0→V1 迁移入口，仅用于迁移命令式旧代码；声明式组件内统一使用 `ft.use_dialog()`（见下表）。
 
+## V1 系列内 minor 升级即爆项（1.1 → 1.2）
+
+V1 系列内的 minor 升级同样带破坏性变更，且多数为**静默回归**（不抛异常，只是行为/类型变了）。项目已在 1.2 升级时按本表完成迁移，后续跨 minor 升级须重新逐项核对。
+
+| # | 类别 | 1.1（旧，禁止） | 1.2（必须） | 检测方式 |
+|---|------|----------------|-------------|---------|
+| 1 | 表格控件 | `flet-datatable2` 的 `DataTable2` / `DataColumn2` / `DataRow2` | 核心 `ft.DataTable` + `ft.DataColumn(width=)` + `ft.DataRow` | ImportError（依赖已移除） |
+| 2 | 表格滚动 | 依赖 `flet-datatable2` 自带滚动 + `visible_horizontal_scroll_bar` | `scroll=ft.ScrollMode.AUTO`，且表格须处于有界高度容器（`expand=True`） | 静默回归（行不构建 / 只有表头） |
+| 3 | 表格内容宽度 | `min_width` | `min_content_width` | 静默回归（约束落在表格外框，列被压缩） |
+| 4 | 表格行高 | `data_row_height` | `data_row_min_height` + `data_row_max_height` | 静默回归（行高随内容浮动） |
+| 5 | 分段按钮 | `selected=[...]`（`list[str]`） | `selected={...}`（`set[str]`） | 类型收窄（pyright）+ 语义不一致 |
+| 6 | 依赖包 | `flet-datatable2` 与主包锁步 | 该包已弃用并移除，锁步包清单为四包 + `flet-mcp` | 依赖清单 / `scripts/verify_versions.py` |
+
+- 表格布局与 hover/锚点契约见 [project-differences.md §4.12](./project-differences.md#412-原生-ftdatatable-表格适配层datatable2table)；分段按钮契约见 [§4.13](./project-differences.md#413-segmentedbutton-的-selected-为-setstr12-收窄)。
+- 独立包被移除时，须同步 `pyproject.toml`、由 pre-commit 重新生成的 `requirements*.txt`、`AStockScreener.spec` 的 `hiddenimports` / `collect_data_files` 与 `scripts/verify_versions.py` 的包清单，四者缺一即产生打包或启动期 ImportError。
+
 ## 声明式组件内 API 契约
 
 新代码（声明式 `@ft.component` 组件）内必须使用的 API。与上方 V0→V1 迁移表互为补充：声明式组件内 API 优先，迁移表仅在迁移旧代码时参考。
