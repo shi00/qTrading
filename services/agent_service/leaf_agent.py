@@ -1448,7 +1448,7 @@ async def run_leaf_agent(
         evidence=deps.evidence,
         source_text=source_text_loader,
     )
-    capabilities = (*capabilities, verifier.guardrail())
+    capabilities = (*capabilities, verifier.state_capability(), verifier.guardrail())
 
     base_model_settings = resolve_prompt_cache_settings(
         binding.snapshot,
