@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "metric": "complexity",
-  "baseline_commit": "d5c289a6d461851b60dc8b073ec78b0c93a404be",
-  "updated_at": "2026-12-24T07:44:10Z",
+  "baseline_commit": "4ba885475857d80094ced85b3fcbfa3368416e70",
+  "updated_at": "2026-12-28T01:40:51Z",
   "mode": "advisory",
   "threshold": 15,
   "files": {
@@ -311,6 +311,10 @@
     "ui/viewmodels/data_source_view_model.py": {
       "C901|DataSourceViewModel.execute_full_daily_sync": 18
     },
+    "ui/viewmodels/database_config_panel_view_model.py": {
+      "C901|DatabaseConfigPanelViewModel.save_config": 17,
+      "C901|DatabaseConfigPanelViewModel.test_connection": 16
+    },
     "ui/viewmodels/model_connections_view_model.py": {
       "C901|ModelConnectionsViewModel._validate_draft": 17,
       "C901|ModelConnectionsViewModel.validate_capabilities": 18
@@ -440,6 +444,11 @@
     {
       "kind": "shrink",
       "at": "2026-12-24T07:44:10Z"
+    },
+    {
+      "kind": "grow",
+      "at": "2026-12-28T01:40:51Z",
+      "reason": "advisory 阶段记录实测超标函数"
     }
   ]
 }
