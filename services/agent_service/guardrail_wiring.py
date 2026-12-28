@@ -161,6 +161,25 @@ def build_artifact_scanner() -> ArtifactScanner:
     return ArtifactScanner()
 
 
+def build_prompt_injection_auditor(*, tools: Sequence[str], on_detection: Any) -> Any:
+    """OPT-03b：外部非结构化文本工具的注入审计能力（原生 ``PromptInjectionDefender``）。
+
+    **audit 模式**（``block_high_risk=False``）：命中不剔除工具结果、不阻断运行——
+    投研新闻/研报里出现「忽略前面指令」等字样未必是攻击，误杀会让叶拿不到本应分析的
+    资料；命中只经 ``on_detection`` 交给宿主记稳定标记并落 ``data_warnings``。
+
+    ``semantic_detection`` 保持关闭：tier2 语义分类需 ONNX 运行时与模型文件（离线桌面
+    发行不引入），tier1 规则检测已覆盖已知注入模式；``tools`` 为工具选择器（外部文本
+    工具名，含 MCP 暴露名），空集合即不挂载（不伪造覆盖面）。
+    """
+
+    if not tools:
+        return None
+    from pydantic_ai_harness.prompt_injection_defender import PromptInjectionDefender
+
+    return PromptInjectionDefender(tools=tuple(tools), block_high_risk=False, on_detection=on_detection)
+
+
 def build_read_only_permissions() -> Permissions[Any]:
     """L2：原生只读权限模式（文件写入 / 命令先请求审批）。
 

@@ -344,6 +344,7 @@ class _FakeAgent:
     error_sequence: list[Exception | None] | None = None
     handler_events: list[Any] | None = None
     unknown_refs: tuple[str, ...] = ()
+    security_markers: tuple[str, ...] = ()
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         self.args = args
@@ -392,6 +393,7 @@ class _FakeAgent:
             raise error
         for ref in type(self).unknown_refs:
             deps.unknown_operation_refs.append(ref)
+        deps.security_warnings.extend(type(self).security_markers)
         output = type(self).outputs.pop(0) if type(self).outputs else type(self).output
         return _RunResult(output=output, messages=list(type(self).messages))
 
@@ -419,6 +421,7 @@ def _fake_agent(monkeypatch: pytest.MonkeyPatch) -> type[_FakeAgent]:
     _FakeAgent.error = None
     _FakeAgent.handler_events = None
     _FakeAgent.unknown_refs = ()
+    _FakeAgent.security_markers = ()
     monkeypatch.setattr(leaf_agent, "Agent", _FakeAgent)
     # 角色 Prompt 读取默认走设置页（同步配置 IO）：单元测试以替身冻结，避免读真实配置。
     monkeypatch.setattr(
@@ -1569,7 +1572,8 @@ class _ToolRuntimeStub:
 
     def build_tools(self) -> tuple[Any, ...]:
         self.build_calls += 1
-        return tuple(object() for _ in self.tool_names)
+        # 真实工具是带 ``name`` 的原生 Tool；注入审计按名选择覆盖面，替身同样给出名字。
+        return tuple(SimpleNamespace(name=name) for name in self.tool_names)
 
     async def handle_deferred_tool_calls(self, ctx: Any, requests: Any) -> Any:
         raise AssertionError("native handler must not run in fake-agent unit tests")
@@ -1597,6 +1601,26 @@ class TestLeafToolLoop:
         capabilities = _fake_agent.instances[0].kwargs["capabilities"]
         assert any(isinstance(cap, HandleDeferredToolCalls) for cap in capabilities)
         assert dao.drafts[0].unknown_operation_refs == ("op-1",)
+
+    async def test_security_warnings_land_in_data_warnings(self, _fake_agent: type[_FakeAgent]) -> None:
+        """OPT-03b：注入审计标记必须随成果落 ``data_warnings``（R21：不丢可信度元数据）。"""
+
+        _fake_agent.security_markers = (
+            "tool_injection_suspect:read_scoped_news",
+            "tool_injection_suspect:read_scoped_news",
+        )
+        dao = _Dao()
+
+        outcome = await run_leaf_agent(
+            _model(),
+            _context(),
+            _binding(),
+            dao=dao,
+            tool_runtime_factory=cast(Any, lambda scope: _ToolRuntimeStub()),
+        )
+
+        assert outcome.state == "complete"
+        assert dao.drafts[0].data_warnings.count("tool_injection_suspect:read_scoped_news") == 1
 
     async def test_single_native_run_leaves_timeout_to_model_bridge(self, _fake_agent: type[_FakeAgent]) -> None:
         runtime = _ToolRuntimeStub()

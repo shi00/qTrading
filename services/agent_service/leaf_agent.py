@@ -80,7 +80,11 @@ from services.agent_service.capability_wiring import (
     resolve_prompt_cache_settings,
 )
 from services.agent_service.skills import ManagedSkillStore, SkillManifest, SkillVersionRef
-from services.agent_service.guardrail_wiring import build_artifact_scanner, build_leaf_guardrails
+from services.agent_service.guardrail_wiring import (
+    build_artifact_scanner,
+    build_leaf_guardrails,
+    build_prompt_injection_auditor,
+)
 from services.agent_service.leaf_output import LeafResearchReport, build_leaf_output_type, goal_coverage_for
 from services.agent_service.leaf_runtime import (
     AGENT_RESEARCH_SCENARIO_ID,
@@ -656,6 +660,9 @@ class LeafAgentDeps:
     unknown_operation_refs: list[str] = field(default_factory=list, compare=False, repr=False)
     #: A-5a/C-1：本轮成功只读工具产出的证据文本（护栏据此允许引用工具结果）。
     evidence: EvidenceCollector = field(default_factory=EvidenceCollector, compare=False, repr=False)
+    #: OPT-03b：外部非结构化文本工具命中的注入嫌疑标记（稳定、去重前原样收集），
+    #: 终态落 ``data_warnings``（R21：已知不可信信号不得在持久化边界丢弃）。
+    security_warnings: list[str] = field(default_factory=list, compare=False, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1475,6 +1482,32 @@ async def run_leaf_agent(
         source_text=source_text_loader,
     )
     capabilities = (*capabilities, verifier.state_capability(), verifier.guardrail())
+    if supports_tools and tools:
+        # OPT-03b：外部非结构化文本（新闻 / 用户研报 / 第三方 MCP 结果）挂原生审计
+        # 模式注入防护——命中只记稳定标记 + 脱敏日志，不剔除结果（不误杀正常研报），
+        # 标记随成果落 ``data_warnings`` 供人工复核（R21）。
+        security_warnings = deps.security_warnings
+
+        def _record_injection_suspect(ctx: Any, call: Any, verdict: Any) -> None:
+            marker = f"tool_injection_suspect:{call.tool_name}"
+            if marker not in security_warnings:
+                security_warnings.append(marker)
+            # R9：只记工具名 / 风险级别 / 命中类别数，不落命中正文或模式片段。
+            logger.warning(
+                "[LeafAgent] external tool result flagged as prompt injection "
+                "(tool=%s risk=%s detections=%d execution=%s node=%s)",
+                call.tool_name,
+                getattr(verdict, "risk_level", "unknown"),
+                len(getattr(verdict, "detections", ()) or ()),
+                context.execution_id,
+                context.node.node_id,
+            )
+
+        auditor = build_prompt_injection_auditor(
+            tools=tuple(tool.name for tool in tools), on_detection=_record_injection_suspect
+        )
+        if auditor is not None:
+            capabilities = (*capabilities, auditor)
 
     base_model_settings = resolve_prompt_cache_settings(
         binding.snapshot,
@@ -1753,7 +1786,9 @@ async def run_leaf_agent(
         coverage=None,
         missing_fields=tuple(item for item in report.missing_fields if item.strip()),
         failed_signal_dates=(),
-        data_warnings=verification.data_warnings,
+        # R21/BT-03：可信度元数据必须在持久化边界保留——验证缺口 + 外部工具注入
+        # 可疑标记（去重保序）一并落库，供成果卡与人工复核展示，不得丢弃。
+        data_warnings=tuple(dict.fromkeys((*verification.data_warnings, *deps.security_warnings))),
         limitations=tuple(item for item in report.limitations if item.strip()),
         verification_state=verification.verification_state,
         execution_state="partial" if wrap_up_limit is not None else "complete",
