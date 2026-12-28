@@ -12,7 +12,8 @@
     字体分片由 ``_font_urls.find_missing_fonts`` 按文件名完整性校验，不纳入摘要清单；
     原因见 manifest 的 ``fonts.digest_exempt_reason``。
 
-被 ``tests/e2e/conftest.py`` 启动期断言与 ``scripts/sync_e2e_assets.py`` 复用。
+被 ``tests/e2e/conftest.py`` 启动期断言复用；同步资产后用
+``python -m tests.e2e._asset_manifest`` 重建清单（字体分片由 ``scripts/sync_e2e_fonts.py`` 同步）。
 """
 
 from __future__ import annotations

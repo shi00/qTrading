@@ -36,6 +36,7 @@ from ui.components.flet_type_helpers import (
     get_control_value,
     safe_on_change,
     safe_on_click,
+    safe_on_select,
 )
 from ui.components.toast_manager import show as show_toast
 from ui.hooks import use_viewmodel
@@ -348,7 +349,7 @@ def ModelConnectionForm(
             value=value,
             options=[ft.dropdown.Option(key, text) for key, text in options],
             width=AppStyles.CONTROL_WIDTH_MD,
-            on_select=safe_on_change(lambda e: update(get_control_value(e.control, ft.Dropdown))),
+            on_select=safe_on_select(lambda e: update(get_control_value(e.control, ft.Dropdown))),
         )
 
     def _path_row(
@@ -385,7 +386,7 @@ def ModelConnectionForm(
             value=draft.adapter_kind,
             options=[ft.dropdown.Option(kind) for kind in _ADAPTER_OPTIONS],
             width=AppStyles.CONTROL_WIDTH_MD,
-            on_select=safe_on_change(lambda e: vm.update_adapter_kind(get_control_value(e.control, ft.Dropdown))),
+            on_select=safe_on_select(lambda e: vm.update_adapter_kind(get_control_value(e.control, ft.Dropdown))),
         ),
     )
     enabled_switch = ft.Switch(
@@ -427,7 +428,7 @@ def ModelConnectionForm(
                 *[ft.dropdown.Option(pid, _provider_option_label(pid)) for pid in provider_ids],
             ],
             width=AppStyles.CONTROL_WIDTH_MD,
-            on_select=safe_on_change(lambda e: vm.update_provider(get_control_value(e.control, ft.Dropdown) or "")),
+            on_select=safe_on_select(lambda e: vm.update_provider(get_control_value(e.control, ft.Dropdown) or "")),
         )
         catalog_ids = {model_id for model_id, _ctx in state.catalog_models}
         model_catalog = ft.Dropdown(
@@ -445,7 +446,7 @@ def ModelConnectionForm(
             enable_search=True,
             editable=True,
             leading_icon=ft.Icons.SEARCH,
-            on_select=safe_on_change(_on_select_catalog_model_factory(vm)),
+            on_select=safe_on_select(_on_select_catalog_model_factory(vm)),
         )
         adapter_fields = [
             provider_dropdown,

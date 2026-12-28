@@ -15,7 +15,7 @@ from typing import Any
 
 import flet as ft
 
-from ui.components.flet_type_helpers import get_control_value, safe_on_change, safe_on_click
+from ui.components.flet_type_helpers import get_control_value, safe_on_change, safe_on_click, safe_on_select
 from ui.components.settings_widgets import DashboardCard, SectionHeader
 from ui.hooks import use_viewmodel
 from ui.i18n import I18n, get_observable_state
@@ -313,7 +313,7 @@ def MCPServicesTab(lifecycle: Any | None = None) -> ft.Container:
                                     ft.dropdown.Option(key=kind, text=I18n.get(label_key))
                                     for kind, label_key in _TRANSPORT_LABEL_KEYS.items()
                                 ],
-                                on_select=safe_on_change(_on_transport_change),
+                                on_select=safe_on_select(_on_transport_change),
                                 disabled=state.busy,
                                 **_input_style(),
                             ),
@@ -579,7 +579,7 @@ def MCPServicesTab(lifecycle: Any | None = None) -> ft.Container:
                 label=I18n.get("mcp_role_default"),
                 value=draft.default_key or "",
                 options=default_options,
-                on_select=safe_on_change(_on_role_default),
+                on_select=safe_on_select(_on_role_default),
                 disabled=current.busy,
                 **_input_style(),
             )

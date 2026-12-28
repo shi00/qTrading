@@ -17,7 +17,7 @@ from typing import Any
 
 import flet as ft
 
-from ui.components.flet_type_helpers import get_control_value, safe_on_change, safe_on_click
+from ui.components.flet_type_helpers import get_control_value, safe_on_change, safe_on_click, safe_on_select
 from ui.components.settings_widgets import DashboardCard, SectionHeader
 from ui.hooks import use_viewmodel
 from ui.i18n import I18n, get_observable_state
@@ -409,7 +409,7 @@ def SkillsTab(service: Any | None = None, user_scope: str = "local-desktop") -> 
                                 ft.dropdown.Option(key=kind, text=I18n.get(label_key))
                                 for kind, label_key in _KIND_LABEL_KEYS.items()
                             ],
-                            on_select=safe_on_change(_on_import_kind),
+                            on_select=safe_on_select(_on_import_kind),
                             disabled=state.busy,
                             **_input_style(),
                         ),

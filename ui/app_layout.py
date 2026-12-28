@@ -165,7 +165,8 @@ def _normalize_shortcut_key(key: str | None) -> str:
 
     Flet ``KeyboardEvent.key`` 为可读键名 (如 ``"1"`` / ``"A"`` / ``"F5"``);
     归一化 ``"Digit1"`` / ``"Numpad1"`` → ``"1"``, ``"KeyA"`` → ``"A"``,
-    其余字母统一大写, 便于匹配。
+    其余字母统一大写, 便于匹配。Flutter 上报的小键盘键名带空格
+    (``"Numpad 1"``), 因此前缀剥离后必须先去除残余空格再判数字。
     """
     if not key:
         return ""
@@ -173,8 +174,10 @@ def _normalize_shortcut_key(key: str | None) -> str:
     if not stripped:
         return ""
     for prefix in ("Digit", "Numpad"):
-        if stripped.startswith(prefix) and stripped[len(prefix) :].isdigit():
-            return stripped[len(prefix) :]
+        if stripped.startswith(prefix):
+            rest = stripped[len(prefix) :].strip()
+            if rest.isdigit():
+                return rest
     if stripped.startswith("Key") and len(stripped) == 4:
         return stripped[3:].upper()
     return stripped.upper() if len(stripped) == 1 else stripped
