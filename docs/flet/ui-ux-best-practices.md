@@ -96,6 +96,7 @@ Flet 使用 Flutter 渲染，但 Flet Python API 不等同于 Flutter Widget API
 - **[建议]** 优先使用浅层、可读的布局结构。
 - **[必须]** 工具区换行或内容增长时，主要内容不能被压缩到不可用。
 - **[建议]** 每个方向保持清晰的主要滚动区域，避免相互争夺滚轮和焦点的嵌套滚动。
+- **[建议]** 数据表格优先采用原生 `ft.DataTable(scroll=...)`（吸顶表头 + 内部双向滚动 + `empty=` 空态列结构），禁止在裸 `DataTable` 外硬包 `Row(scroll=AUTO)` 或 `Column(scroll=AUTO)`（会与表格内部滚动叠加，争夺滚轮与焦点）。契约见 [project-differences.md §4.12](./project-differences.md#412-原生-ftdatatable-表格适配层datatable2table)。
 - **[可选]** 固定工具区、表头或摘要区，但不得显著挤压主要内容。
 
 具体布局机制与已验证陷阱见 [`project-differences.md`](./project-differences.md)，本文不重复维护。
@@ -124,6 +125,7 @@ Flet 使用 Flutter 渲染，但 Flet Python API 不等同于 Flutter Widget API
 - **[建议]** 单个立即生效的设置使用 Switch。
 - **[建议]** 需要随表单统一提交的布尔值使用 Checkbox。
 - **[建议]** 少量互斥选项使用 Radio；选项较多或空间受限时使用 Dropdown。
+- **[建议]** 2–4 项高频视图模式切换（表格/卡片/分栏等）优先使用 `SegmentedButton`（`selected` 为 `set[str]`，读取用 `next(iter(selected))`），避免下拉框把高频切换藏进二次点击。
 - **[建议]** 多选使用 Checkbox 列表或明确支持多选的组件，不用多个 Switch 模拟多选。
 
 上述选择是 UX 启发式规则，不是控件 API 契约；具体属性和事件以
@@ -204,7 +206,8 @@ Flet 使用 Flutter 渲染，但 Flet Python API 不等同于 Flutter Widget API
 ## 7. 桌面交互
 
 - **[必须]** 核心流程可由鼠标和键盘完成，细则见无障碍基线。
-- **[可选]** 高频操作提供快捷键，但快捷键不能成为唯一入口。
+- **[建议]** 高频操作提供快捷键，但快捷键不能成为唯一入口。
+- **[建议]** 对话类多行输入框启用 `shift_enter=True`（Enter 提交 / Shift+Enter 换行），并在 hint 文案中显式提示；出站预检/确认等阻断态下必须同时阻断 Enter 提交（不能靠禁用按钮单点兜底）。纵向数值参数表单可启用 `move_focus_on_up_down_keys=True`，支持 ↑/↓ 连续微调。
 - **[必须]** Hover、右键和双击只能作为加速方式，不能承载唯一功能。
 - **[建议]** 滚轮作用于指针所在的可滚动区域，避免滚动页面时意外修改数值字段。
 - **[建议]** 窗口缩放后保持当前任务、选择和输入，不因布局切换丢失业务状态。

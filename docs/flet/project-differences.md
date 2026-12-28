@@ -77,7 +77,8 @@ VM 须满足 `_ViewModelProtocol`（结构性类型，见 [`ui/hooks.py`](../../
 | 声明式 Dialog | `ft.use_dialog()` Hook | **`ft.use_dialog()` Hook**（声明式组件内唯一契约） | [v1-api-constraints.md §声明式组件内 API 契约](./v1-api-constraints.md#声明式组件内-api-契约) |
 | `use_effect` cleanup | setup 返回 cleanup 函数 | **显式 `cleanup=` 参数传入** | [v1-api-constraints.md §声明式组件内 API 契约](./v1-api-constraints.md#声明式组件内-api-契约) |
 | 异步阻塞段 | `asyncio.to_thread` / `page.run_thread` | **`ThreadPoolManager.run_async(TaskType.IO/CPU)`** | R16 红线（见 §5） |
-| 响应式断点 | xs/sm/md/lg/xl/xxl 576~1400 | **沿用 Flet 默认断点**，视图栅格经 `AppStyles.COL_*` 预置配置统一消费 | [`ui/theme.py`](../../ui/theme.py) `AppStyles` |
+| 响应式断点 | xs/sm/md/lg/xl/xxl 576~1400 | **沿用 Flet 默认断点**，视图栅格经 `AppStyles.COL_*` 预置配置统一消费；需要 Python 侧断点状态时 **`ft.use_page_size(selector)`**（必须传 selector），禁止手写 `page.on_resize` 链式挂载 | [`ui/theme.py`](../../ui/theme.py) `AppStyles`、[v1-api-constraints.md §响应式](./v1-api-constraints.md#4-i18n--响应式声明式实现) |
+| 数据表格 | 裸 `DataTable` 外包 `Row(scroll=AUTO)` / 独立 `flet-datatable2` | **核心 `ft.DataTable(scroll=AUTO)` + `fixed_top_rows=1` + `min_content_width` + `DataColumn(size=/width=)` + `empty=`**，外层有界高度容器 | [§4.12](#412-原生-ftdatatable-表格适配层datatable2table) |
 | 桌面打包 | `flet pack` | **PyInstaller**（[`AStockScreener.spec`](../../AStockScreener.spec)） | [依赖管理](../guides/dependency-management.md) |
 
 ---
@@ -159,7 +160,7 @@ ft.use_effect(setup, dependencies=[], cleanup=cleanup)
 
 **适用场景**：单页行数有明确上限（如 `page_size=100`、`MAX_ROWS_UI=100`）的表格。无上限场景仍需用 `ListView` 虚拟化，但必须确保父容器有稳定非零高度。
 
-**升级触发条件**：单页行数 ≥500 或构建耗时 > 50ms 时，评估切换回 `ListView(build_controls_on_demand=True)` 并解决 E2E 视口高度为 0 时的子控件不构建问题（可能需要 `page.on_resize` 等待布局稳定）。
+**升级触发条件**：单页行数 ≥500 或构建耗时 > 50ms 时，评估切换回 `ListView(build_controls_on_demand=True)` 并解决 E2E 视口高度为 0 时的子控件不构建问题（等待布局稳定须用 `ft.use_page_size` 识别尺寸就绪，不得新写 `page.on_resize` 链式挂载）。
 
 ### 4.6 CanvasKit 点击需真实鼠标事件（语义细节见 E2E 指南）
 
