@@ -11,6 +11,7 @@
 """
 
 import inspect
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import flet as ft
@@ -30,6 +31,7 @@ from ui.components.datatable2_table import (
     _assert_table_positive_size,
     _clamp_width,
     _column_alignments,
+    _next_rows_token,
     _total_width,
     next_sort_state,
 )
@@ -677,6 +679,37 @@ class TestTableLevelLayout:
         assert result.fixed_top_rows == 1
         # 行集合变化即重建 (旧表 list_view_key 语义)
         assert str(result.key).startswith("dt2_")
+
+
+class TestRowsTokenMonotonic:
+    """表格 key 令牌: 单调修订号, 不依赖 ``id()`` 对象地址 (翻页后滚动归零)。"""
+
+    def test_same_rows_object_keeps_token(self):
+        state = SimpleNamespace(current=(None, 0))
+        rows = [_make_row()]
+        assert _next_rows_token(state, rows) == 1
+        assert _next_rows_token(state, rows) == 1, "同一行集合对象重渲染不得换令牌(否则滚动被无谓重置)"
+
+    def test_new_rows_object_advances_token(self):
+        state = SimpleNamespace(current=(None, 0))
+        assert _next_rows_token(state, [_make_row()]) == 1
+        assert _next_rows_token(state, [_make_row()]) == 2, "行集合换对象(翻页/排序)必须换令牌"
+
+    def test_token_never_repeats_across_many_pages(self):
+        state = SimpleNamespace(current=(None, 0))
+        tokens = [_next_rows_token(state, [_make_row()]) for _ in range(200)]
+        assert tokens == list(range(1, 201))
+        assert len(set(tokens)) == 200, "200 次换页必须得到 200 个互异令牌"
+
+    def test_token_advances_even_if_object_address_reused(self):
+        """地址复用场景: 旧 list 释放后新 list 可能落在同一地址, 令牌仍须推进。"""
+
+        state = SimpleNamespace(current=(None, 0))
+        first = [_make_row()]
+        assert _next_rows_token(state, first) == 1
+        del first
+        second = [_make_row()]
+        assert _next_rows_token(state, second) == 2
 
 
 class TestCellRendering:

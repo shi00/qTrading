@@ -1257,8 +1257,8 @@ class TestSQLConsoleTabComponentBody:
 class TestSQLConsoleTabResultMemo:
     """P1-02: SQL 文本编辑触发重渲染时，结果表行/列对象身份必须保持稳定。
 
-    ``DataTable2`` 的 key 为 ``f"dt2_{id(rows_list)}"``；行 list 每次重渲染重建会让
-    Flutter 端整表卸载重建（翻页/滚动位置归零 + 打字卡顿）。``on_change`` 只改
+    ``DataTable2`` 的 key 为 ``f"dt2_{修订号}"``（`_next_rows_token` 按行集合对象身份单调自增）；
+    行 list 每次重渲染重建会让 Flutter 端整表卸载重建（翻页/滚动位置归零 + 打字卡顿）。``on_change`` 只改
     sql_text，不应影响结果表 key。
     """
 

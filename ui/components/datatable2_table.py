@@ -112,6 +112,21 @@ def _is_missing_value(val: str) -> bool:
     return val.strip() in _MISSING_MARKERS
 
 
+def _next_rows_token(state: Any, rows_list: list[Any]) -> int:
+    """行集合修订号 (表格 key 令牌): 只在 ``rows_list`` 对象身份变化时 +1。
+
+    为何不用 ``id(rows_list)``: ``id()`` 是对象地址, CPython 会复用已释放对象的地址——
+    上一页 list 被回收后, 新一页 list 可能拿到同一地址, 令牌不变 → Flutter 不重建表格 →
+    翻页后沿用上一页滚动位置。修订号单调递增, 与地址无关; ``state`` 持有上一份 list
+    引用使身份比较始终有效, 同时保证「同一行对象 (主题/locale/列宽变化) → 同令牌」,
+    不会因无关重渲染而重置滚动。
+    """
+    prev_rows, prev_rev = state.current
+    if prev_rows is not rows_list:
+        state.current = (rows_list, prev_rev + 1)
+    return state.current[1]
+
+
 def _column_alignments(
     columns: list[dict[str, Any]],
     rows: list[dict[str, Any]],
@@ -635,8 +650,9 @@ def _DataTable2Table(
         lambda: _column_alignments(effective_cols, rows_list),
         dependencies=[effective_cols, rows],
     )
-    # 与旧表 list_view_key 等价: 行集合对象变化即重建, 避免翻页后沿用上一页的滚动偏移
-    rows_token = id(rows_list)
+    # 与旧表 list_view_key 等价: 行集合对象变化即重建, 避免翻页后沿用上一页的滚动偏移。
+    # 令牌取单调修订号而非 id(rows_list)——见 _next_rows_token 的缺陷说明。
+    rows_token = _next_rows_token(ft.use_ref((None, 0)), rows_list)
 
     # --- 列宽拖拽 handler 工厂 (R13 契约) ---
     def _make_drag_start_handler(col_id: str, current_width: int) -> Callable[..., None]:
