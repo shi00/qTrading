@@ -592,6 +592,10 @@ class ModelManagementPage:
     TAB_ROUTES = "routes"
     TAB_USAGE = "usage"
 
+    #: 编辑器滚回布局范围时的滚轮步长（px）与步数上限（≈3s 上限）。
+    _EDITOR_SCROLL_STEP_PX = 400
+    _EDITOR_SCROLL_MAX_STEPS = 20
+
     def __init__(self, page: FletPage):
         self.page = page
         self.ap = AnchorPage(page.page, page)
@@ -618,10 +622,43 @@ class ModelManagementPage:
         await self.ap.expect_visible(EIDS.MODEL.ADD_CONNECTION, timeout_ms=timeout_ms)
 
     async def expect_connection_editor(self, timeout_ms: int = TIMEOUTS.INTERACTION) -> None:
-        """断言连接编辑器（三步创建）已展开（名称 / 适配器字段 + 步骤导航）。"""
+        """断言连接编辑器（三步创建）已展开（名称 / 适配器字段 + 步骤导航）。
+
+        断言前先 ``_scroll_editor_into_layout``：步骤导航会触发设置面板整树重建、
+        视口回到顶部，编辑器字段可能整体落在 Flutter 布局范围之外（见该方法说明）。
+        """
+        await self._scroll_editor_into_layout()
         await self.ap.expect_visible(EIDS.MODEL.NAME_INPUT, timeout_ms=timeout_ms)
         await self.ap.expect_visible(EIDS.MODEL.ADAPTER_DROPDOWN, timeout_ms=timeout_ms)
         await self.ap.expect_visible(EIDS.MODEL.EDITOR_NEXT, timeout_ms=timeout_ms)
+
+    async def _scroll_editor_into_layout(self) -> None:
+        """把三步创建编辑器的适配器字段滚入 Flutter 布局范围（可见则立即返回）。
+
+        CI run 52478968819 实证：``click_editor_prev`` 触发设置面板整树重建后视口
+        回到顶部，``name_input`` 仍在而 ``adapter_dropdown`` 等 16s 不可见，失败
+        截图停在「AI 性能调优」区域。CanvasKit 只为视口（含 cacheExtent）内的子
+        节点生成语义节点，视口外的 anchor 整体消失，``expect_visible`` 无从命中。
+
+        修复方式与 ``AnchorPage.scroll_into_view`` 一致：用真实滚轮
+        （``page.mouse.wheel``）驱动 Flutter ScrollPosition——DOM
+        ``scrollIntoView()`` 不驱动 Flutter 渲染，故不使用。先回到顶部再自上而下
+        扫描，避免当前滚动位置在编辑器之上/之下时方向不确定。
+        """
+        page = self.page.page
+        locator = page.locator(f'flt-semantics[flt-semantics-identifier="{EIDS.MODEL.ADAPTER_DROPDOWN[0]}"]')
+        if await locator.count() > 0 and await locator.first.is_visible():
+            return
+        viewport = page.viewport_size or {"width": 1280, "height": 720}
+        await page.mouse.move(viewport["width"] / 2, viewport["height"] / 2)
+        for _ in range(5):
+            await page.mouse.wheel(0, -2000)
+            await page.wait_for_timeout(100)
+        for _ in range(self._EDITOR_SCROLL_MAX_STEPS):
+            if await locator.count() > 0 and await locator.first.is_visible():
+                return
+            await page.mouse.wheel(0, self._EDITOR_SCROLL_STEP_PX)
+            await page.wait_for_timeout(150)
 
     async def expect_routes_view(self, timeout_ms: int = TIMEOUTS.INTERACTION) -> None:
         """断言「场景配置」页关键交互可见（三场景导航 + 保存当前场景）。"""
