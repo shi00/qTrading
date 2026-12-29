@@ -342,7 +342,7 @@ def _start_flet_app_once(
     proc = subprocess.Popen(
         [sys.executable, "main.py"],
         cwd=str(PROJECT_ROOT),
-        env=env,
+        env=_with_stack_dump_hook(env),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         encoding="utf-8",
@@ -373,6 +373,23 @@ def _start_flet_app_once(
         proc.terminate()
         raise
     return proc, url, paths
+
+
+def _with_stack_dump_hook(env: dict[str, str]) -> dict[str, str]:
+    """给应用子进程注入「周期性全线程栈转储」钩子（卡死取证）。
+
+    通过 ``PYTHONPATH`` 挂载 ``tests/e2e/_stack_dump/sitecustomize.py``：解释器启动
+    即导入，按 ``QTRADING_STACK_DUMP_S`` 周期把全部线程栈写到 stderr（汇入 E2E 应用
+    日志）。用于定位「进程存活但事件循环不再响应」的卡死——CI 实证 core-a 在 screener
+    策略跑完后的第 13 个浏览器会话起，应用既不再打印日志也不再响应 HTTP/WS。
+    """
+    stack_dump_dir = Path(__file__).resolve().parent.parent / "_stack_dump"
+    if not stack_dump_dir.is_dir():
+        return env
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = str(stack_dump_dir) + (os.pathsep + existing if existing else "")
+    env.setdefault("QTRADING_STACK_DUMP_S", "120")
+    return env
 
 
 def start_flet_app(
