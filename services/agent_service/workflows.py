@@ -2007,9 +2007,13 @@ def _terminal_outcome(
     - ``SUCCESS``：返回值必须是本节点的封闭终态 wire（身份核验）；
     - 有落盘成果：直接投影该成果（实际退出已核）；
     - ``ERROR`` / 恢复耗尽：``failed``（通用错误码，明细留在 DBOS 状态，R9）；
-    - ``CANCELLED`` + 已进入执行但无成果：``failed``（``leaf_workflow_cancelled``，
-      退出已核）——可抢占 step 被取消时 DBOS 先取消并等待 step 任务结束，
-      且取消后拒绝任何后续 step，叶不可能再产出成果；票据可放空；
+    - ``CANCELLED`` + 已进入执行但无成果：``ended``（``leaf_workflow_cancelled``，
+      退出已核）——可抢占 step 被取消时 DBOS 先取消并等待 step 任务结束，且取消后
+      拒绝任何后续 step，叶不可能再产出成果，票据可放空。此处 ``ended`` 取冻结
+      显示状态表的「**终止**」语义（与 :data:`DISPLAY_STATES` 一致，非「正常结束」），
+      **不得**写成 ``failed``：用户主动停止不是业务失败，误报失败会让缺口归因与重试
+      判断都失真；父侧仍按 :data:`_BLOCKING_STATES` 阻断依赖（与 ``failed`` 同效），
+      :func:`object_gaps_from_leaf_summary` 同样落 ``no_result``。
     - ``CANCELLED`` + 无任何执行记录（如启动隔离取消、从未执行）→ ``unknown`` +
       ``exit_verified=False``：执行已结束但成果不可知，**不得**报成 ``ended``
       （把未核退出伪装成正常结束），父保持观察、票据保持占用（树级额度不因未知放空）；
@@ -2034,7 +2038,9 @@ def _terminal_outcome(
         if executed:
             return NodeOutcome(node_id=node_id, state="failed", error_code="leaf_workflow_error")
         if started:
-            return NodeOutcome(node_id=node_id, state="failed", error_code="leaf_workflow_cancelled")
+            # 终止（用户停止/DAG 停轮）不是业务失败：落冻结显示状态的 ``ended``，
+            # 用 ``leaf_workflow_cancelled`` 保留可核对原因（R21：不伪装成失败或成功）。
+            return NodeOutcome(node_id=node_id, state="ended", error_code="leaf_workflow_cancelled", exit_verified=True)
         # 无任何执行记录不能证明实际退出：报未知（非终态）而非 ended，票据不放空。
         return NodeOutcome(
             node_id=node_id,

@@ -391,7 +391,7 @@ DEEP_REVIEW_REFINE_INSTRUCTIONS = (
 # 语义即「按需检索」：资料已完整、且不涉及过往结论时不调用检索；提到过往研究结论、
 # 历史估值假设、此前讨论过的标的或要求跨期对比时才检索。取值必须是原生
 # ``SearchWhen``（``'when_needed'`` / ``'always'``）——原生不接受自由文本提示，
-# 传自由文本在 ``__post_init__`` 直接 ``UserError``，故此处只固化策略取值而非提示正文。
+# 传自由文本在 ``__post_init__`` 直接 ``ValueError``，故此处只固化策略取值而非提示正文。
 CONVERSATION_SEARCH_WHEN_DEFAULT: Literal["when_needed", "always"] = "when_needed"
 
 

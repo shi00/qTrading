@@ -724,16 +724,18 @@ def test_terminal_outcome_maps_cancelled_without_execution_to_unknown() -> None:
     )
 
 
-def test_terminal_outcome_maps_cancelled_after_start_to_failed() -> None:
-    """已进入执行但无成果的取消（可抢占 step 被抢占）→ failed 且退出已核，票据可放空。
+def test_terminal_outcome_maps_cancelled_after_start_to_ended() -> None:
+    """已进入执行但无成果的取消（可抢占 step 被抢占）→ ended（终止）且退出已核。
 
     实测 DBOS 3.7.0：取消后拒绝任何后续 step（Aborting function），叶不可能再产出
-    成果；继续报 unknown 会让父 DAG 票据永久占用。
+    成果，故票据可放空；但用户停止/停轮不是业务失败，必须落冻结显示状态的「终止」
+    ``ended``（``_BLOCKING_STATES`` 同样阻断依赖、缺口同样 ``no_result``），不得报
+    ``failed``，也不得继续 ``unknown``（票据永久占用）。
     """
     outcome = _terminal_outcome("a", state="CANCELLED", output=None, started=True)
     assert outcome == NodeOutcome(
         node_id="a",
-        state="failed",
+        state="ended",
         error_code="leaf_workflow_cancelled",
         exit_verified=True,
     )

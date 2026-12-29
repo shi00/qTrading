@@ -7,7 +7,7 @@
    （``DBOSWorkflowCancelledError``「Aborting function」）。DBOS 版本升级改变该
    行为时本组用例立即变红，避免证据合约悄悄失效。
 2. **端到端**：真实 ``run_leaf_workflow`` + 真取消 → ``verify_leaf_outcome`` 必须
-   收敛为 ``failed/leaf_workflow_cancelled``（退出已核、票据可放空），而不是让父
+   收敛为 ``ended/leaf_workflow_cancelled``（终止，非失败）（退出已核、票据可放空），而不是让父
    DAG 票据永久停在 ``unknown``。
 
 依赖 ``real_embedded_pg`` fixture（临时目录隔离，符合隔离本地验证授权）。
@@ -186,7 +186,7 @@ class TestCancelledLeafConverges:
     """端到端：真实叶 workflow 被取消后收敛为已核失败，票据可放空。"""
 
     @pytest.mark.asyncio(loop_scope="session")
-    async def test_cancelled_leaf_projects_verified_failed_outcome(self, cancel_db_url: str) -> None:
+    async def test_cancelled_leaf_projects_verified_ended_outcome(self, cancel_db_url: str) -> None:
         await _reset_runtime_schemas(cancel_db_url)
         node = PlanNodeSpec(node_id="n-cancel", target="取消目标", role_key="researcher")
         payload = build_leaf_payload(
@@ -218,7 +218,7 @@ class TestCancelledLeafConverges:
 
             assert wire is not None
             outcome = decode_node_outcome(wire, "$.node_outcome")
-            assert outcome.state == "failed"
+            assert outcome.state == "ended"
             assert outcome.error_code == "leaf_workflow_cancelled"
             assert outcome.exit_verified is True
         finally:

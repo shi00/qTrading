@@ -1602,6 +1602,30 @@ class TestLeafToolLoop:
         assert any(isinstance(cap, HandleDeferredToolCalls) for cap in capabilities)
         assert dao.drafts[0].unknown_operation_refs == ("op-1",)
 
+    async def test_injection_audit_covers_third_party_tools(self, _fake_agent: type[_FakeAgent]) -> None:
+        """OPT-03b：审计覆盖面 = 全部第三方 MCP 工具 + 外部文本内置工具白名单。
+
+        内置结构化只读工具（行情/财报/标的概览）不进审计，避免结构化数据里的普通
+        文字被误判成注入而污染 ``data_warnings``。
+        """
+
+        runtime = _ToolRuntimeStub(("read_scoped_news", "mcp__news__search"))
+
+        await run_leaf_agent(
+            _model(),
+            _context(),
+            _binding(),
+            dao=_Dao(),
+            tool_runtime_factory=cast(Any, lambda scope: runtime),
+        )
+
+        capabilities = _fake_agent.instances[0].kwargs["capabilities"]
+        auditors = [cap for cap in capabilities if type(cap).__name__ == "PromptInjectionDefender"]
+        assert auditors, "有外部文本工具时必须挂载注入审计"
+        assert tuple(auditors[0].tools) == ("read_scoped_news", "mcp__news__search")
+        # 白名单只含非结构化文本工具，结构化只读工具不得进入审计面。
+        assert frozenset({"read_scoped_news", "read_prepared_source"}) == leaf_agent._EXTERNAL_TEXT_BUILTIN_TOOLS
+
     async def test_security_warnings_land_in_data_warnings(self, _fake_agent: type[_FakeAgent]) -> None:
         """OPT-03b：注入审计标记必须随成果落 ``data_warnings``（R21：不丢可信度元数据）。"""
 

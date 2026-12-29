@@ -168,6 +168,9 @@ LEAF_AGENT_NAME: Final[str] = "qtrading_research"
 #: 叶成果类别（研究答复，不冒充股票 final/candidate；按角色映射属后续分片）。
 LEAF_RESULT_KIND: Final[str] = "explanation"
 
+#: 外部非结构化文本的内置只读工具（新闻 / 用户研报资料）：注入审计的固定覆盖面。
+_EXTERNAL_TEXT_BUILTIN_TOOLS: Final[frozenset[str]] = frozenset({"read_scoped_news", "read_prepared_source"})
+
 #: 叶消费的设置页研究角色键：叶是「子研究角色」（默认正文 + 用户追加的唯一来源）。
 LEAF_ROLE_PROMPT_KEY: Final[str] = "sub"
 
@@ -531,7 +534,7 @@ def _materialize_skill_session(store: ManagedSkillStore, refs: Sequence[SkillVer
     scanner = build_artifact_scanner()
     for directory, manifest in verified:
         scan = scanner.scan((directory / "SKILL.md").read_text(encoding="utf-8"), source=manifest.name)
-        if scan.findings:
+        if scan.flagged:
             raise ValueError(f"frozen skill flagged by artifact scanner: {manifest.name}")
     view_root = Path(tempfile.mkdtemp(prefix="qtrading-skill-view-"))
     try:
@@ -1503,9 +1506,15 @@ async def run_leaf_agent(
                 context.node.node_id,
             )
 
-        auditor = build_prompt_injection_auditor(
-            tools=tuple(tool.name for tool in tools), on_detection=_record_injection_suspect
+        # 覆盖面只取「外部非结构化文本」工具：新闻 / 用户研报资料 + 全部第三方 MCP
+        # 工具；内置结构化只读工具（行情、财报、标的概览）不进审计，避免结构化数据
+        # 里出现的普通文字被误判成注入而污染 ``data_warnings``。
+        external_tool_names = tuple(
+            tool.name
+            for tool in tools
+            if tool in mcp_tools or getattr(tool, "name", None) in _EXTERNAL_TEXT_BUILTIN_TOOLS
         )
+        auditor = build_prompt_injection_auditor(tools=external_tool_names, on_detection=_record_injection_suspect)
         if auditor is not None:
             capabilities = (*capabilities, auditor)
 
