@@ -730,7 +730,7 @@ class TestCollapseKeepsDraftAndExecution:
         assert {control.kwargs["width"] for control in components} == {440}
 
     def test_resize_into_narrow_breakpoint_collapses_secondary_drawer(self, layout_env) -> None:
-        """F-09/OPT-2：视口跨入 <1600 断点时收起第二槽（use_page_size selector + effect）。"""
+        """F-09：视口跨入 <1600 断点时收起第二槽（use_page_size selector + effect）。"""
 
         page = layout_env["page"]
         page.width = 1700
