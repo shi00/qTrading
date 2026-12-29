@@ -1160,6 +1160,45 @@ class TestSQLConsoleTabComponentBody:
         )
         assert isinstance(empty_state, ft.Container) and empty_state.visible is False
 
+    def test_result_table_has_bounded_height_ancestor(
+        self,
+        mock_i18n_state,
+        mock_app_colors_state,
+        mock_metadata,
+    ):
+        """核心 ``ft.DataTable(scroll=...)`` 必须有界高度：结果表不得挂在滚动 Column 内。
+
+        E2E 实证（PR #3028 core-b）：结果表位于 ``Column(scroll=AUTO)`` 内时高度无界，
+        Flutter 用 "DataTable with scroll needs a bounded height." 错误占位替换整表，
+        查询成功（返回 2 行）但行内容不渲染。滚动职责应收敛到 DataTable 自身。
+        """
+        from ui.views.data_view import SQLConsoleTab
+
+        vm = _FakeDataExplorerViewModel()
+        vm._set_state(
+            sql_success=True,
+            sql_result_columns=("col1",),
+            sql_result_rows=(SqlResultRow(values=(1,)), SqlResultRow(values=(2,))),
+            sql_error=None,
+        )
+        component = make_component(SQLConsoleTab, state=vm.state, vm=vm)
+        result, _ = _mount(component)
+
+        table_hosts = [
+            c for c in _find_by_type(result, ft.Container) if type(getattr(c, "content", None)).__name__ == "Component"
+        ]
+        assert len(table_hosts) == 1, "SQL 结果表应唯一挂载于一个 Container 内"
+        table_host = table_hosts[0]
+        assert table_host.expand is True, "结果表容器必须 expand（父级有界高度来源）"
+
+        scrolling_ancestors = [
+            col for col in _find_by_type(result, ft.Column) if col.scroll is not None and table_host in col.controls
+        ]
+        assert not scrolling_ancestors, (
+            "结果表不得直接挂在滚动 Column 内：核心 ft.DataTable(scroll=...) 需要高度有界，"
+            "否则 Flutter 渲染 'DataTable with scroll needs a bounded height.' 错误占位"
+        )
+
     def test_sql_editor_present(
         self,
         mock_i18n_state,

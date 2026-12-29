@@ -1276,7 +1276,12 @@ def SQLConsoleTab(state: DataExplorerState, vm: DataExplorerViewModel) -> ft.Col
             ft.Container(
                 content=ft.Column(
                     [empty_state, result_table],
-                    scroll=ft.ScrollMode.AUTO,
+                    # 核心 ft.DataTable(scroll=...) 自带双向滚动，但要求父高度有界：
+                    # 此处若给 Column 加 scroll=AUTO，子级高度无界，Flutter 会用
+                    # "DataTable with scroll needs a bounded height." 错误占位替换整表
+                    # （E2E 实证：查询成功返回 2 行但行内容不渲染）。滚动职责收敛到
+                    # DataTable 自身，Column 以 expand 从有界父容器取剩余高度。
+                    expand=True,
                 ),
                 expand=True,
                 padding=AppStyles.SPACING_SM,
