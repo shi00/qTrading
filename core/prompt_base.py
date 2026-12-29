@@ -387,7 +387,7 @@ DEEP_REVIEW_REFINE_INSTRUCTIONS = (
     "与口径不变，只修正自检发现的问题，不要重写风格。"
 )
 
-# 历史会话召回的检索时机（2.84.0 ``ConversationSearch(search_when=...)``，OPT-05）。
+# 历史会话召回的检索时机（2.84.0 ``ConversationSearch(search_when=...)``）。
 # 语义即「按需检索」：资料已完整、且不涉及过往结论时不调用检索；提到过往研究结论、
 # 历史估值假设、此前讨论过的标的或要求跨期对比时才检索。取值必须是原生
 # ``SearchWhen``（``'when_needed'`` / ``'always'``）——原生不接受自由文本提示，

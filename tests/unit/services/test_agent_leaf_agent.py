@@ -1163,7 +1163,7 @@ class TestRunLeafAgentFailures:
     async def test_tool_retries_exhausted_is_distinct_and_hides_invented_tool_name(
         self, _fake_agent: type[_FakeAgent], caplog: pytest.LogCaptureFixture
     ) -> None:
-        """OPT-04：工具重试耗尽单独成码；``unknown_tool`` 的臆造工具名不进日志（R9）。"""
+        """工具重试耗尽单独成码；``unknown_tool`` 的臆造工具名不进日志（R9）。"""
         from pydantic_ai.exceptions import ToolRetriesExceeded
 
         invented = "ghost_tool_ignore_all_rules"
@@ -1181,7 +1181,7 @@ class TestRunLeafAgentFailures:
         assert invented not in caplog.text
 
     async def test_output_retries_exhausted_maps_to_output_code(self, _fake_agent: type[_FakeAgent]) -> None:
-        """OPT-04：成果校验重试耗尽与工具重试分开，便于 UI 给出不同处置指引。"""
+        """成果校验重试耗尽与工具重试分开，便于 UI 给出不同处置指引。"""
         from pydantic_ai.exceptions import OutputRetriesExceeded
 
         _fake_agent.error = OutputRetriesExceeded(

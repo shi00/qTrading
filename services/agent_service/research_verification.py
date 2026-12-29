@@ -119,7 +119,7 @@ def _evidence_ids_from_messages(messages: Sequence[ModelMessage]) -> set[str]:
 
 @dataclass(kw_only=True)
 class ResearchEvidenceStateCapability(AbstractCapability[Any]):
-    """把「可引用来源 / 工具证据 ID 白名单」作为原生能力状态随请求发给模型（OPT-02）。
+    """把「可引用来源 / 工具证据 ID 白名单」作为原生能力状态随请求发给模型。
 
     痛点：长研究触发压缩后早期工具返回被清空或改写，模型忘记精确 ``evidence_id``
     拼写，提交成果时被 :class:`ResearchVerification` 判 ``source_not_in_context``

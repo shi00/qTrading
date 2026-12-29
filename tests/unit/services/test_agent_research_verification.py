@@ -270,7 +270,7 @@ def _state_value(part: StatePart) -> Any:
 
 
 class TestResearchEvidenceStateCapability:
-    """OPT-02：可引用 ID 白名单跨压缩不丢，且重放可从历史确定性重建。"""
+    """可引用 ID 白名单跨压缩不丢，且重放可从历史确定性重建。"""
 
     def test_history_rebuild_matches_memory_and_skips_failed_results(self) -> None:
         capability = ResearchEvidenceStateCapability(

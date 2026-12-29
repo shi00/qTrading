@@ -64,7 +64,7 @@ class TestCapabilities:
         assert recall.max_scanned_messages == 2000
 
     def test_recall_search_timing_is_when_needed(self) -> None:
-        """OPT-05：检索时机固定为按需（`when_needed`），提示同时给出调用与不调用条件。"""
+        """检索时机固定为按需（`when_needed`），提示同时给出调用与不调用条件。"""
 
         services = _services(_FakeDao())
         _bind(services)
