@@ -551,6 +551,25 @@ class TestRunLeafAgentSuccess:
         assert "ToolSearch" not in names
         assert "FileUnderstanding" in names  # 读文件理解不注册函数工具，保留
 
+    async def test_unsupported_tool_calling_profile_declares_no_capability_tools(
+        self, _fake_agent: type[_FakeAgent]
+    ) -> None:
+        """LIVE-01 兜底：能力栈自身也不得在无工具能力时注册函数工具（含韧性/窗口/压缩档）。"""
+
+        binding = dataclasses.replace(_binding(), profile={"supports_tools": False})
+
+        await run_leaf_agent(_model(), _context(), binding, dao=_Dao())
+
+        for capability in _fake_agent.instances[0].kwargs["capabilities"]:
+            getter = getattr(capability, "get_toolset", None)
+            if getter is None:
+                continue
+            toolset = getter()
+            if toolset is None:
+                continue
+            declared = getattr(toolset, "tools", {})
+            assert not declared, f"{type(capability).__name__} 在无工具能力时仍声明函数工具"
+
     async def test_unsupported_tool_calling_profile_registers_no_hidden_function_tools(
         self, _fake_agent: type[_FakeAgent]
     ) -> None:
