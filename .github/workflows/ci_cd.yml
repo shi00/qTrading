@@ -3553,11 +3553,24 @@ jobs:
         with:
           subject-path: Output/AStockScreener-Setup-${{ matrix.variant }}.exe
 
+      # 分支名可含 `/`（如 fix/xxx），而 artifact 名禁止 `/` 等字符：分支 dispatch 时
+      # 下方上传曾以 "The artifact name is not valid: AStockScreener-Setup-fix/..." 失败
+      # （run 52481040493 的 cpu 变体）。tag 名不含斜杠，发布路径命名保持不变。
+      - name: Sanitize ref name for artifact
+        id: artifact-ref
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        shell: pwsh
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $name = $env:REF_NAME -replace '[\\/:*?"<>|]', '-'
+          "name=$name" >> $env:GITHUB_OUTPUT
+
       - name: Upload Build Artifact (non-tag)
         if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: AStockScreener-Setup-${{ github.ref_name }}-windows-${{ matrix.variant }}
+          name: AStockScreener-Setup-${{ steps.artifact-ref.outputs.name }}-windows-${{ matrix.variant }}
           path: Output/AStockScreener-Setup-${{ matrix.variant }}.exe
           retention-days: 7
 
