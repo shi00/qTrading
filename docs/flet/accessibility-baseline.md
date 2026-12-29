@@ -41,7 +41,8 @@
 ### 2.4 键盘路径
 
 - **Tab 顺序**：控件树顺序与视觉顺序一致（声明式渲染天然保证）。
-- **Enter 提交**：表单提交按钮必须可由 Enter 键触发（`ft.TextField(on_submit=...)` 链接到提交逻辑）。
+- **Enter 提交**：表单提交按钮必须可由 Enter 键触发（`ft.TextField(on_submit=...)` 链接到提交逻辑）；对话类多行输入用 `shift_enter=True` 区分 Enter 提交与 Shift+Enter 换行，阻断态（如出站预检待确认）必须同时阻断 Enter 提交。
+- **快捷键键名标准化**：快捷键与键盘事件匹配统一使用 `ft.KeyboardKey` 枚举（主键盘与小键盘同时覆盖，如 `DIGIT_1` + `NUMPAD_1`），禁止手拼 `"Digit"` / `"Numpad"` 前缀字符串——小键盘键名含空格（`"Numpad 1"`），手拼漏空格会让小键盘用户完全不可达（历史实存 Bug）。
 - **Esc 关闭 Dialog**：Dialog 必须支持 Esc 键关闭（Flet V1 `ft.use_dialog` 默认支持，禁止禁用）。
 - **焦点可见**：禁止全局禁用焦点边框（如 `ft.TextField(border={ft.ControlState.FOCUSED: ft.OutlineInputBorder(side=ft.BorderSide(color=ft.Colors.TRANSPARENT))})`）。
 
@@ -112,7 +113,7 @@
 
 | 例外 | 对应条款 | 现状说明 | 修复方向 / 复查触发条件 |
 |------|---------|---------|------------------------|
-| 表格键盘遍历降级（`ui/components/datatable2_table.py`） | §2.4 键盘路径 | Flet 无表格 focus/grid 键盘遍历（无 Focus 控件、DataTable 无 on_key、KeyboardListener 无 focus 遍历），键盘用户无方向键导航 | 复查触发：Flet 升级提供表格 focus/grid 能力，或 KeyboardListener 组合方案经 E2E 验证可行（与 `datatable2_table.py` 的 `# NOTE(lazy:)` 语义一致） |
+| 表格键盘遍历降级（`ui/components/datatable2_table.py`） | §2.4 键盘路径 | 原生 `ft.DataTable`（1.2 起滚动引擎内置）仍无表格 focus/grid 单元格遍历：无 `on_key`、无方向键导航，键盘用户无法逐格移动；行点击与列排序按钮仍可 Tab 到达 | 复查触发：Flet 升级提供表格 focus/grid 能力，或 KeyboardListener 组合方案经 E2E 验证可行（与 `datatable2_table.py` 的 `# NOTE(lazy:)` 语义一致） |
 | 滑块数值输入框（`ui/components/slider_input.py`） | §2.1 Label 关联（持久 label） | 仅设置 `tooltip=semantic_name` 提供可访问名称，**未设置持久 `label=`**；结构契约测试接受 `tooltip=`，故扫描不报红，但未满足本条款的持久视觉标签要求 | 修复方向：补持久 `label=`（或经批准的等价视觉标签方案）并同步结构测试；复查触发：组件下一次变更、可访问性 audit 或真实读屏实测前 |
 | 排序指示语义（`ui/components/datatable2_table.py` 排序指示） | §2.1 Label 关联 | 已修复（债表 M12-020）：可见排序指示改用 `ft.Icon(ft.Icons.ARROW_UPWARD)` / `ft.Icon(ft.Icons.ARROW_DOWNWARD)`，不再依赖字体字形；读屏语义由 `Text.semantics_label` 的文字文案（`table_sort_asc` / `table_sort_desc`）承载，E2E 朗读锚点已迁移为语义文案断言 | 已落地/复核通过（由 `tests/unit/ui/test_datatable2_table.py` 结构契约守护）；复查触发：排序指示再次变更或可访问性 audit 时 |
 

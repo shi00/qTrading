@@ -26,7 +26,6 @@ from collections.abc import Callable
 
 import flet as ft
 import flet_charts as fch
-from flet_datatable2 import DataTable2
 
 from ui.components.datatable2_table import HEADER_HEIGHT as _TABLE_HEADING_HEIGHT
 from ui.components.datatable2_table import ROW_HEIGHT as _TABLE_ROW_HEIGHT
@@ -40,7 +39,7 @@ logger = logging.getLogger(__name__)
 
 _TRADES_PAGE_SIZE = 50
 
-# 表格最小宽度（触发水平滚动阈值；低于该宽度时 DataTable2 内部横向滚动）
+# 表格最小宽度（触发水平滚动阈值；低于该宽度时 ft.DataTable 内部横向滚动）
 _TRADES_TABLE_MIN_WIDTH = 720
 _MONTHLY_TABLE_MIN_WIDTH = 520
 
@@ -530,6 +529,16 @@ def _build_nav_chart(
             points=strategy_points,
             color=AppColors.PRIMARY,
             stroke_width=2,
+            # flet-charts 1.2：净值曲线下方渐变面积（色值经 AppColors + with_opacity，R23 合规）
+            gradient_area=fch.LineChartGradientArea.WHOLE_CHART,
+            below_line_gradient=ft.LinearGradient(
+                begin=ft.Alignment.TOP_CENTER,
+                end=ft.Alignment.BOTTOM_CENTER,
+                colors=[
+                    ft.Colors.with_opacity(0.22, AppColors.PRIMARY),
+                    ft.Colors.with_opacity(0.0, AppColors.PRIMARY),
+                ],
+            ),
         )
     ]
 
@@ -688,17 +697,18 @@ def _build_trades_table(
         content=ft.Column(
             controls=safe_controls(
                 [
-                    # DataTable2: 原生 sticky header + 双向滚动 (expand=True 必须, PoC 硬约束),
+                    # ft.DataTable(scroll=...): 原生 sticky header + 双向滚动 (有界高度必须),
                     # 表头不再随行滚动移出；不再外包 Column(scroll=AUTO)（会与内部滚动叠加）。
-                    DataTable2(
+                    ft.DataTable(
                         columns=columns,
                         rows=rows,
                         expand=True,
+                        scroll=ft.ScrollMode.AUTO,
                         fixed_top_rows=1,
-                        data_row_height=_TABLE_ROW_HEIGHT,
+                        data_row_min_height=_TABLE_ROW_HEIGHT,
+                        data_row_max_height=_TABLE_ROW_HEIGHT,
                         heading_row_height=_TABLE_HEADING_HEIGHT,
-                        min_width=_TRADES_TABLE_MIN_WIDTH,
-                        visible_horizontal_scroll_bar=True,
+                        min_content_width=_TRADES_TABLE_MIN_WIDTH,
                         heading_row_color=AppColors.TABLE_HEADER_BG,
                         data_row_color={ft.ControlState.HOVERED: AppColors.TABLE_ROW_HOVER},
                         border=ft.Border.all(1, AppColors.DIVIDER),
@@ -736,11 +746,20 @@ def _build_ic_chart(
     has_dates = bool(ic_dates)
 
     bars = []
+    # 只给正/负 IC 极值柱直标数值：期数密集时全柱打标会重叠（flet-charts 1.2 BarChartRodLabel）
+    max_ic_idx = max(range(len(ic_series)), key=lambda idx: ic_series[idx]) if ic_series else None
+    min_ic_idx = min(range(len(ic_series)), key=lambda idx: ic_series[idx]) if ic_series else None
+    label_idxs = {idx for idx in (max_ic_idx, min_ic_idx) if idx is not None and ic_series[idx] != 0}
     for i, ic in enumerate(ic_series):
         color = AppColors.SUCCESS if ic > 0 else AppColors.ERROR if ic < 0 else AppColors.TEXT_SECONDARY
-        rod_kwargs = {"from_y": 0, "to_y": float(ic), "color": color, "width": 8}
+        rod_kwargs: dict[str, typing.Any] = {"from_y": 0, "to_y": float(ic), "color": color, "width": 8}
         if has_dates and i < len(ic_dates):
             rod_kwargs["tooltip"] = f"{ic_dates[i]} IC: {ic:.4f}"
+        if i in label_idxs:
+            rod_kwargs["label"] = fch.BarChartRodLabel(
+                text=f"{ic:+.2f}",
+                text_style=ft.TextStyle(size=AppStyles.FONT_SIZE_CAPTION, color=color),
+            )
         bars.append(fch.BarChartGroup(x=i, rods=[fch.BarChartRod(**rod_kwargs)]))
 
     container = ft.Container(
@@ -855,17 +874,18 @@ def _build_monthly_table(
         )
 
     return ft.Container(
-        # DataTable2: 原生 sticky header + 内部纵向滚动，长周期（如 60 个月）末行不再被裁切；
-        # expand=True 必须（PoC 硬约束：否则行完全不构建），min_width 触发窄窗口水平滚动。
-        content=DataTable2(
+        # ft.DataTable(scroll=...): 原生 sticky header + 内部纵向滚动，长周期（如 60 个月）末行不再被裁切；
+        # expand=True 提供有界高度，min_content_width 触发窄窗口水平滚动。
+        content=ft.DataTable(
             columns=columns,
             rows=rows,
             expand=True,
+            scroll=ft.ScrollMode.AUTO,
             fixed_top_rows=1,
-            data_row_height=_TABLE_ROW_HEIGHT,
+            data_row_min_height=_TABLE_ROW_HEIGHT,
+            data_row_max_height=_TABLE_ROW_HEIGHT,
             heading_row_height=_TABLE_HEADING_HEIGHT,
-            min_width=_MONTHLY_TABLE_MIN_WIDTH,
-            visible_horizontal_scroll_bar=True,
+            min_content_width=_MONTHLY_TABLE_MIN_WIDTH,
             heading_row_color=AppColors.TABLE_HEADER_BG,
             data_row_color={ft.ControlState.HOVERED: AppColors.TABLE_ROW_HOVER},
             border=ft.Border.all(1, AppColors.DIVIDER),

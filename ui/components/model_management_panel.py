@@ -32,7 +32,7 @@ import flet as ft
 from ui.app_services import get_app_services
 from ui.components.config_panels.model_connection_form import ModelConnectionForm, render_message
 from ui.components.config_panels.scenario_route_editor import ScenarioRouteEditor
-from ui.components.flet_type_helpers import get_control_value, safe_on_change, safe_on_click
+from ui.components.flet_type_helpers import get_control_value, safe_on_change, safe_on_click, safe_on_select
 from ui.components.settings_widgets import DashboardCard, SectionHeader
 from ui.hooks import use_viewmodel
 from ui.i18n import I18n, get_observable_state
@@ -535,7 +535,7 @@ def _build_connections_view(
                         value=state.status_filter,
                         width=AppStyles.CONTROL_WIDTH_SM,
                         options=[ft.dropdown.Option(key=k, text=I18n.get(v)) for k, v in _STATUS_FILTER_KEYS.items()],
-                        on_select=safe_on_change(
+                        on_select=safe_on_select(
                             lambda e: vm.set_status_filter(get_control_value(e.control, ft.Dropdown))
                         ),
                     ),
@@ -1070,7 +1070,7 @@ def _filter_dropdown(
         value=value or _FILTER_ALL,
         width=AppStyles.CONTROL_WIDTH_SM,
         options=options,
-        on_select=safe_on_change(on_select),
+        on_select=safe_on_select(on_select),
     )
 
 
@@ -1221,7 +1221,7 @@ def _build_usage_view(
                                     text=I18n.get("model_usage_export_scope_all"),
                                 ),
                             ],
-                            on_select=safe_on_change(
+                            on_select=safe_on_select(
                                 lambda e: vm.set_export_scope(get_control_value(e.control, ft.Dropdown))
                             ),
                         ),

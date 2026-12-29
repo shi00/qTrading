@@ -52,15 +52,27 @@ class FakeSession:
     def schedule_effect(self, hook: Any, is_cleanup: bool) -> None:
         self.scheduled_effects.append((hook, is_cleanup))
         # 同步执行 effect（测试需验证 setup/cleanup 实际执行，而非仅调度）
-        result: Any = None
         if is_cleanup:
-            if hook.cleanup is not None:
-                result = hook.cleanup()
-        else:
-            result = hook.setup()
+            # 与真实调度器一致：先跑 setup 返回的 cleanup（如 use_page_size 的
+            # 退订函数），再跑显式 cleanup= 参数。
+            cleanups: list[Any] = []
+            take_cleanups = getattr(hook, "take_cleanups", None)
+            if callable(take_cleanups):
+                cleanups = list(take_cleanups())
+            elif hook.cleanup is not None:
+                cleanups = [hook.cleanup]
+            for cleanup in cleanups:
+                result: Any = cleanup()
+                if inspect.iscoroutine(result):
+                    asyncio.run(result)
+            return
+        result = hook.setup()
         # async effect：在新事件循环中同步执行返回的 coroutine
         if inspect.iscoroutine(result):
             asyncio.run(result)
+        elif callable(result):
+            # 同步 setup 返回的 cleanup（1.1 起真实调度器存入 _returned_cleanup）
+            hook._returned_cleanup = result
 
     def patch_control(self, *args: Any, **kwargs: Any) -> None:  # noqa: ARG002
         pass
@@ -83,10 +95,15 @@ class FakePage:
 
     含 ``web`` 属性（默认 False），模拟桌面端环境，支持 screener_view 导出逻辑
     `page.web` 判断（Web 模式走 src_bytes 分支，桌面端走原逻辑）。
+
+    含 ``width`` / ``height`` 与 ``_add_resize_listener``，支持 ``ft.use_page_size()``
+    声明式尺寸 hook（listener 注册/退订，``emit_resize`` 模拟窗口尺寸变化）。
     """
 
     session: FakeSession = field(default_factory=FakeSession, compare=False, hash=False)
     web: bool = False
+    width: float = 0.0
+    height: float = 0.0
     # 记录 page.run_task 提交的任务（测试断言挂载期副作用只触发一次）
     scheduled_tasks: list[Any] = field(default_factory=list, compare=False, hash=False)
     # 是否同步驱动被调度协程至完成。默认只记录并关闭协程（同 mock_flet.MockFletPage 语义），
@@ -98,6 +115,31 @@ class FakePage:
         self.services: list[Any] = []
         self._services = FakeServiceRegistry(self.services)
         self._dialogs: _FakeDialogList = _FakeDialogList()
+        self._resize_listeners: list[Any] = []
+
+    def _add_resize_listener(self, listener: Any) -> Any:
+        """模拟 ``Page._add_resize_listener``（ft.use_page_size 订阅入口）。
+
+        返回退订函数，语义与真实 Page 一致（幂等移除）。
+        """
+
+        self._resize_listeners.append(listener)
+
+        def remove() -> None:
+            if listener in self._resize_listeners:
+                self._resize_listeners.remove(listener)
+
+        return remove
+
+    def emit_resize(self, width: float, height: float | None = None) -> None:
+        """模拟窗口尺寸变化：更新 width/height 并按序通知已注册 listener。"""
+
+        from flet.controls.geometry import Size
+
+        self.width = float(width)
+        self.height = float(width if height is None else height)
+        for listener in list(self._resize_listeners):
+            listener(Size(self.width, self.height))
 
     def run_task(self, handler: Any, *args: Any, **kwargs: Any) -> Any:
         """模拟 ``Page.run_task``：记录任务并返回可 cancel 的桩任务。

@@ -32,7 +32,7 @@ from typing import Any
 
 import flet as ft
 
-from ui.components.flet_type_helpers import get_control_value, safe_on_change, safe_on_click
+from ui.components.flet_type_helpers import get_control_value, safe_on_change, safe_on_click, safe_on_select
 from ui.hooks import use_viewmodel
 from ui.i18n import I18n, get_observable_state
 from ui.testing.anchor import anchored
@@ -1029,7 +1029,7 @@ def _build_advisor_section(
                     key="advisor_connection_select",
                     value=draft.advisor_connection_id or "",
                     options=options,
-                    on_select=safe_on_change(
+                    on_select=safe_on_select(
                         lambda e: vm.set_advisor_connection(get_control_value(e.control, ft.Dropdown) or None)
                     ),
                 ),

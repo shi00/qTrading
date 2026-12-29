@@ -683,3 +683,81 @@ class TestActiveGatedTickerScheduling:
             assert not tasks[-1].done()
         finally:
             await _stop_session(session, stop_gate, *tasks)
+
+
+# ============================================================================
+# v1.2.1 #7254 声明式容错回归探针（父先于子重渲染 / 兄弟异常隔离）
+# ============================================================================
+
+
+class _StubUpdateTarget:
+    """最小控件替身：只实现 ``update()``，用于注入更新失败/成功路径。"""
+
+    def __init__(self, name: str, *, fail: bool = False) -> None:
+        self.name = name
+        self.fail = fail
+        self.updated = False
+
+    def update(self) -> None:
+        if self.fail:
+            raise RuntimeError(f"{self.name} render failed")
+        self.updated = True
+
+    def __str__(self) -> str:
+        return self.name
+
+
+def test_declarative_updates_are_ordered_parent_first() -> None:
+    """#7254：更新队列按控件深度排序，父先于子执行重渲染。
+
+    Flet 1.2.1 起同批更新改为 ``sorted(pending_updates, key=Session.__depth)``：
+    父级先渲染，父级移除子树后，子级自己的更新被跳过，不再用过期状态渲染即将卸载
+    的子组件。本探针固定该排序键（私有实现点）：上游改名或删除时失败，提示复核
+    升级说明并更新本探针，不静默放过。
+    """
+    import weakref
+    from collections.abc import Callable
+    from typing import Any, cast
+
+    from flet.messaging.session import Session
+
+    raw_depth = getattr(Session, "_Session__depth", None)
+    assert callable(raw_depth), "Flet Session 缺少 _Session__depth（#7254 父先于子排序键），升级后须复核"
+    depth = cast(Callable[[Any], int], raw_depth)
+
+    parent = ft.Column()
+    child = ft.Text("child")
+    grandchild = ft.Text("grandchild")
+    object.__setattr__(child, "_parent", weakref.ref(parent))
+    object.__setattr__(grandchild, "_parent", weakref.ref(child))
+
+    assert depth(parent) == 0
+    assert depth(child) == 1
+    assert depth(grandchild) == 2
+    assert sorted([grandchild, parent, child], key=depth) == [parent, child, grandchild]
+
+
+def test_declarative_sibling_update_error_is_isolated() -> None:
+    """#7254：单个控件更新抛异常被记录并上报，不阻断同批其它控件更新。
+
+    旧行为下单控件渲染异常会让整页无错假死；1.2.1 起 ``Session.__run_update``
+    捕获异常、记录日志并经 ``Session.error`` 上报，同批兄弟控件继续更新。
+    """
+    from types import SimpleNamespace
+
+    from flet.messaging.session import Session
+
+    run_update = getattr(Session, "_Session__run_update", None)
+    assert callable(run_update), "Flet Session 缺少 _Session__run_update（#7254 异常隔离实现点），升级后须复核"
+
+    reported: list[str] = []
+    session = SimpleNamespace(error=reported.append)
+    failing = _StubUpdateTarget("failing", fail=True)
+    healthy = _StubUpdateTarget("healthy")
+
+    run_update(session, failing)  # 不得抛出
+    run_update(session, healthy)
+
+    assert healthy.updated is True, "兄弟控件更新不应被异常控件阻断"
+    assert len(reported) == 1, "异常应上报一次"
+    assert "failing render failed" in reported[0]

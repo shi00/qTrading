@@ -1,8 +1,10 @@
 """datatable2_table — ``flet-datatable2`` 虚拟化表格适配层.
 
 用途: 保持已删除的 ``virtual_table.py::PaginatedTable`` 的**公开参数契约**不变,
-内部渲染改为 ``flet_datatable2.DataTable2`` (原生行/列虚拟化 + sticky header +
-水平滚动). 调用点以 ``DataTable2Table as PaginatedTable`` 别名迁移, 调用参数不变.
+内部渲染改为核心 ``ft.DataTable(scroll=ft.ScrollMode.AUTO)`` (原生行/列虚拟化 +
+sticky header + 水平滚动). 调用点以 ``DataTable2Table as PaginatedTable`` 别名迁移,
+调用参数不变. 文件名与导出名保持 ``datatable2_table`` / ``DataTable2Table`` 仅为
+兼容既有调用点与覆盖率基线键 (Flet 1.2 起 ``flet-datatable2`` 已弃用并移除依赖).
 
 行为等价迁移 (自 ``virtual_table.py``):
 - 单元格渲染语义: trend 涨跌色与 +/- 前缀、代码列 TextSpan 拆分、数值列等宽字体、
@@ -12,13 +14,13 @@
   镜像累加 + Python 级节流
 - 列宽持久化: ``col_widths_key`` + ``on_load_col_widths`` / ``on_persist_col_widths``
 
-``flet-datatable2`` PoC 硬约束 (见 docs/superpowers/specs/poc/2026-11-29-datatable2-poc.md):
-1. ``DataTable2`` 必须 ``expand=True``, 否则行完全不构建;
+核心 ``ft.DataTable`` 滚动模式硬约束 (1.2 起滚动引擎并入核心控件):
+1. 开启 ``scroll`` 后表格必须处于有界高度容器 (本层用 ``expand=True``), 否则行不构建;
 2. 列宽拖拽用 ``use_ref`` 镜像累加, ``set_state`` 只做展示同步;
 3. 拖拽回调中禁止调用 ``page.update()`` (会取消手势, 后续 update/end 丢失);
 4. 列宽渲染有滞后, 不得依赖拖拽 update 后立刻读到新宽度.
 
-行 anchor 差异: ``DataRow2`` 无整行 Control 包裹, 行 anchor 落在**首列 DataCell 内容**上
+行 anchor 差异: ``ft.DataRow`` 无整行 Control 包裹, 行 anchor 落在**首列 DataCell 内容**上
 (bbox = 首列文本节点, 点击仍命中行 ``on_tap``, PoC G1 实测).
 """
 
@@ -33,7 +35,6 @@ from collections.abc import Callable
 from typing import Any
 
 import flet as ft
-from flet_datatable2 import DataColumn2, DataRow2, DataTable2
 
 from ui.components.flet_type_helpers import safe_controls
 from ui.i18n import I18n, get_observable_state
@@ -109,6 +110,21 @@ def _clamp_width(width: float, min_width: int, max_width: int) -> int:
 def _is_missing_value(val: str) -> bool:
     """缺失值判定: ""/"-" 视为缺失, 不参与列数值性推断。"""
     return val.strip() in _MISSING_MARKERS
+
+
+def _next_rows_token(state: Any, rows_list: list[Any]) -> int:
+    """行集合修订号 (表格 key 令牌): 只在 ``rows_list`` 对象身份变化时 +1。
+
+    为何不用 ``id(rows_list)``: ``id()`` 是对象地址, CPython 会复用已释放对象的地址——
+    上一页 list 被回收后, 新一页 list 可能拿到同一地址, 令牌不变 → Flutter 不重建表格 →
+    翻页后沿用上一页滚动位置。修订号单调递增, 与地址无关; ``state`` 持有上一份 list
+    引用使身份比较始终有效, 同时保证「同一行对象 (主题/locale/列宽变化) → 同令牌」,
+    不会因无关重渲染而重置滚动。
+    """
+    prev_rows, prev_rev = state.current
+    if prev_rows is not rows_list:
+        state.current = (rows_list, prev_rev + 1)
+    return state.current[1]
 
 
 def _column_alignments(
@@ -634,8 +650,9 @@ def _DataTable2Table(
         lambda: _column_alignments(effective_cols, rows_list),
         dependencies=[effective_cols, rows],
     )
-    # 与旧表 list_view_key 等价: 行集合对象变化即重建, 避免翻页后沿用上一页的滚动偏移
-    rows_token = id(rows_list)
+    # 与旧表 list_view_key 等价: 行集合对象变化即重建, 避免翻页后沿用上一页的滚动偏移。
+    # 令牌取单调修订号而非 id(rows_list)——见 _next_rows_token 的缺陷说明。
+    rows_token = _next_rows_token(ft.use_ref((None, 0)), rows_list)
 
     # --- 列宽拖拽 handler 工厂 (R13 契约) ---
     def _make_drag_start_handler(col_id: str, current_width: int) -> Callable[..., None]:
@@ -700,17 +717,17 @@ def _DataTable2Table(
     _assert_table_positive_size(total_w, HEADER_HEIGHT, ROW_HEIGHT)
 
     data_columns = [
-        DataColumn2(
+        ft.DataColumn(
             label=_build_header_label(col, sort_col, sort_asc, on_sort, col_anchor, drag_handlers),
-            fixed_width=_col_width(col_widths, col),
+            width=_col_width(col_widths, col),
         )
         for col in effective_cols
     ]
 
-    def _build_data_rows() -> list[DataRow2]:
+    def _build_data_rows() -> list[ft.DataRow]:
         has_row_click = on_row_click is not None
         return [
-            DataRow2(
+            ft.DataRow(
                 cells=_build_row_cells(
                     row_data,
                     data_cols,
@@ -751,13 +768,16 @@ def _DataTable2Table(
         ],
     )
 
-    return DataTable2(
+    return ft.DataTable(
         columns=data_columns,
         rows=data_rows,
         # 行集合变化时以 key 重建, 复刻旧表 list_view_key 语义 (翻页后滚动位置归零)
         key=f"dt2_{rows_token}",
-        # PoC 硬约束 1: expand=True 必须, 否则行完全不构建 (实测 0 行)
+        # 滚动表格引擎要求有界高度: expand=True 时行按视口构建
         expand=True,
+        # 核心 ft.DataTable 的滚动模式 (横纵双轴, 溢出轴才显示滚动条) —
+        # 取代旧 flet-datatable2 的默认滚动与 visible_horizontal_scroll_bar
+        scroll=ft.ScrollMode.AUTO,
         fixed_top_rows=1,
         # 宽表水平滚动时冻结首列 (配合 fixed_columns_color: 冻结列底色与表体一致)
         fixed_left_columns=fixed_left_columns,
@@ -766,7 +786,9 @@ def _DataTable2Table(
         # 视口按需构建 (行数≥100 且等高且 fixed_top_rows>=1); E2E 下显式关闭,
         # 保证语义树中所有行控件确定存在、选择器可稳定定位。
         build_rows_on_demand=not is_e2e_mode(),
-        min_width=total_w,
+        # 不传 min_content_width：全部列已用 DataColumn(width=) 固定宽度，内容宽度恒等于
+        # 各列宽之和（= total_w），该参数只对 DataColumn.size 分宽的列起作用，此处属无效约束。
+        # 另注意切勿改用 LayoutControl.min_width，那约束的是表格外框而非内容
         # 列宽语义对齐旧表: 列宽已含单元格 padding, 关闭主题默认的列间距/水平外边距,
         # 否则每列实际可用宽度比旧表少约 20px (持久化列宽会显得变窄、更早省略)
         column_spacing=0,
@@ -774,12 +796,12 @@ def _DataTable2Table(
         # 主题 data_table_theme 给所有单元格设了等宽字体; 旧表仅数值列用等宽,
         # 此处显式置空让单元格 Text 自身的字体/颜色生效, 避免文本列被等宽化
         data_text_style=ft.TextStyle(),
-        data_row_height=ROW_HEIGHT,
+        data_row_min_height=ROW_HEIGHT,
+        data_row_max_height=ROW_HEIGHT,
         heading_row_height=HEADER_HEIGHT,
-        # 行 hover 用状态色 (PoC G5: DataTable2 无行级 on_hover 回调, 可接受降级)
+        # 行 hover 用状态色 (核心 DataTable 无行级 on_hover 回调, 可接受降级)
         data_row_color={ft.ControlState.HOVERED: AppColors.TABLE_ROW_HOVER},
         heading_row_color=AppColors.TABLE_HEADER_BG,
-        visible_horizontal_scroll_bar=True,
     )
 
 

@@ -159,13 +159,28 @@ def _parse_navigate_message(message: str) -> tuple[str, str | None]:
 SHORTCUT_TAB_PREFIX = "tab:"  # "tab:<n>": 切换到导航栏第 n 项 (1-based)
 SHORTCUT_FOCUS_NAV = "focus_nav"  # 聚焦导航栏切换按钮
 
+# 快捷键按键 → 导航栏 0-based 索引。键统一取官方 ``ft.KeyboardKey`` 枚举值
+# （``DIGIT_1``..``DIGIT_7``），不手拼 "Digit"/"Numpad" 前缀。
+# 小键盘键由 ``_normalize_shortcut_key`` 归一化为同一数字键名（``"Numpad 1"`` → ``"1"``），
+# 因此无需单列 ``NUMPAD_*`` 条目——列了也永远不会被归一化结果命中（死条目）。
+_TAB_SHORTCUT_KEYS: dict[str, int] = {
+    ft.KeyboardKey.DIGIT_1: 0,
+    ft.KeyboardKey.DIGIT_2: 1,
+    ft.KeyboardKey.DIGIT_3: 2,
+    ft.KeyboardKey.DIGIT_4: 3,
+    ft.KeyboardKey.DIGIT_5: 4,
+    ft.KeyboardKey.DIGIT_6: 5,
+    ft.KeyboardKey.DIGIT_7: 6,
+}
+
 
 def _normalize_shortcut_key(key: str | None) -> str:
     """归一化按键标签, 容忍跨平台键名变体 (纯函数)。
 
     Flet ``KeyboardEvent.key`` 为可读键名 (如 ``"1"`` / ``"A"`` / ``"F5"``);
     归一化 ``"Digit1"`` / ``"Numpad1"`` → ``"1"``, ``"KeyA"`` → ``"A"``,
-    其余字母统一大写, 便于匹配。
+    其余字母统一大写, 便于匹配。Flutter 上报的小键盘键名带空格
+    (``"Numpad 1"``), 因此前缀剥离后必须先去除残余空格再判数字。
     """
     if not key:
         return ""
@@ -173,8 +188,10 @@ def _normalize_shortcut_key(key: str | None) -> str:
     if not stripped:
         return ""
     for prefix in ("Digit", "Numpad"):
-        if stripped.startswith(prefix) and stripped[len(prefix) :].isdigit():
-            return stripped[len(prefix) :]
+        if stripped.startswith(prefix):
+            rest = stripped[len(prefix) :].strip()
+            if rest.isdigit():
+                return rest
     if stripped.startswith("Key") and len(stripped) == 4:
         return stripped[3:].upper()
     return stripped.upper() if len(stripped) == 1 else stripped
@@ -197,13 +214,10 @@ def _resolve_shortcut(event: ft.KeyboardEvent) -> str | None:
     key = _normalize_shortcut_key(event.key)
     if not key:
         return None
-    if len(key) == 1 and key.isdigit():
-        position = int(key)
-        if 1 <= position <= len(NavTabs):
-            # position 为 1-based 导航序号; 动作携带 0-based 索引 (= NavigationRail selected_index)
-            return f"{SHORTCUT_TAB_PREFIX}{position - 1}"
-        return None
-    if key == "F":
+    if (tab_index := _TAB_SHORTCUT_KEYS.get(key)) is not None and tab_index < len(NavTabs):
+        # tab_index 为 0-based 导航序号 (= NavigationRail selected_index)
+        return f"{SHORTCUT_TAB_PREFIX}{tab_index}"
+    if key == ft.KeyboardKey.F:
         return SHORTCUT_FOCUS_NAV
     return None
 
@@ -868,9 +882,11 @@ def AgentDrawersHost(
     secondary_drawer_ref: Any = ft.use_ref(None)
     active_drawer_ref.current = active_drawer
     secondary_drawer_ref.current = secondary_drawer
-    # 视口宽度（page.on_resize 驱动；初值从 page.width 读取，<1600 只允许单抽屉）。
-    viewport_width, set_viewport_width = ft.use_state(0.0)
-    resize_prev_holder: Any = ft.use_ref(None)
+    # 视口是否允许双抽屉（ft.use_page_size + selector：只在跨断点时重渲染，避免拖动窗口
+    # 逐像素重建 7 页 Stack）。宽度尚未测量时 selector 返回 None，表示未知、不做收拢副作用。
+    dual_drawer_allowed = ft.use_page_size(
+        lambda size: (float(size.width) >= DUAL_DRAWER_MIN_WIDTH) if size.width else None
+    )
     # D09-11: 接线事实在渲染顶层解析一次，供三处 VM 接线复用（重渲染不再重复推导）。
     wiring_user_scope = str(getattr(agent_wiring, "user_scope", LOCAL_DESKTOP_USER_SCOPE))
     # F37: 多模型对比接线（独立面板；不改动研究观察层热点文件）
@@ -936,13 +952,19 @@ def AgentDrawersHost(
     business_state, business_vm = use_viewmodel(vm=business_shared_vm)
 
     def _effective_viewport_width() -> float:
-        """当前视口宽度：优先实时 page.width，回退到 on_resize 最近一次上报值。"""
+        """当前视口宽度：优先实时 page.width，回退到 use_page_size 的断点结论。
+
+        与 OPT-2 蓝图的有意偏离：蓝图建议断点判断直接返回 use_page_size 布尔；此处保留
+        实时像素读取，供抽屉宽度档位（440/600）等**本次渲染的尺寸计算**使用——它只读不写、
+        不构成重渲染触发源（重渲染仅由 ``dual_drawer_allowed`` 的离散值变化触发），
+        见 docs/flet/v1-api-constraints.md §4「读取像素值做布局分档」条款。
+        """
 
         page = _get_page()
         live = getattr(page, "width", None) if page is not None else None
         if isinstance(live, int | float) and float(live) > 0:
             return float(live)
-        return float(viewport_width or 0.0)
+        return DUAL_DRAWER_MIN_WIDTH if dual_drawer_allowed else 0.0
 
     def _dual_drawers_allowed() -> bool:
         """仅宽视口允许双抽屉并排（1024 最小宽度只保留单槽）。"""
@@ -1025,35 +1047,18 @@ def AgentDrawersHost(
             return
         _open_drawer(kind)
 
-    def _setup_resize() -> None:
-        """挂载 page.on_resize（链式保留 prev），宽视口判定随窗口变化更新。"""
+    def _collapse_secondary_when_narrow() -> None:
+        """视口跨入窄断点时自动收起第二槽，避免双抽屉并排挤破 1024 最小宽度。
 
-        page = _get_page()
-        if page is None:
-            return
-        resize_prev_holder.current = getattr(page, "on_resize", None)
+        ``ft.use_page_size(selector)`` 只在双抽屉许可翻转时重渲染；槽位收拢是渲染后的
+        副作用，放在 effect 中执行（依赖该布尔结论），不在渲染期改状态。宽度未知
+        （``None``）时不做收拢，避免启动首帧误关用户已打开的第二槽。
+        """
 
-        def _on_resize(e: Any) -> None:
-            prev = resize_prev_holder.current
-            if callable(prev):
-                prev(e)
-            width = getattr(e, "width", None)
-            if isinstance(width, int | float) and float(width) > 0:
-                set_viewport_width(float(width))
-                if float(width) < DUAL_DRAWER_MIN_WIDTH and secondary_drawer_ref.current is not None:
-                    # 视口收窄：自动收起第二槽，避免继续并排挤破 1024 最小宽度。
-                    _set_drawer_slots(active_drawer_ref.current, None)
+        if dual_drawer_allowed is False and secondary_drawer_ref.current is not None:
+            _set_drawer_slots(active_drawer_ref.current, None)
 
-        page.on_resize = _on_resize
-
-    def _cleanup_resize() -> None:
-        page = _get_page()
-        prev = resize_prev_holder.current
-        resize_prev_holder.current = None
-        if page is not None:
-            page.on_resize = prev
-
-    ft.use_effect(_setup_resize, dependencies=[], cleanup=_cleanup_resize)
+    ft.use_effect(_collapse_secondary_when_narrow, dependencies=[dual_drawer_allowed])
 
     def _note_nav_intent() -> None:
         """登记一次导航意图（同步递增，供迟到回执判定用户是否已离开）。"""

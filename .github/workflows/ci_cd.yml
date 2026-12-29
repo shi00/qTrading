@@ -1642,7 +1642,7 @@ jobs:
           # - pytest-playwright：playwright 已随 requirements-optional.txt 安装，此处补 runner，
           #   固定版本保证 5 腿一致（迁入 pyproject 会触发全量重锁，单独 PR 处理）。
           extras: |
-            flet-web==1.1.4
+            flet-web==1.2.2
             pytest-playwright==0.8.0
 
       - name: Get Playwright Version
@@ -1925,7 +1925,7 @@ jobs:
           uv-cache-dir: ${{ matrix.uv_cache_dir }}
           # flet-web 预装防止 Flet 运行时在无 venv 的系统 Python 上并发自装（Linux 腿
           # Embedded PG Tests 曾因此失败，run 30110045876）；与 e2e-tests 同一修复。
-          extras: flet-web==1.1.4
+          extras: flet-web==1.2.2
 
       # P1-3：sidecar 二进制按源码哈希缓存并跨 job 复用（统一实现见
       # .github/actions/setup-sidecar-binary）。未命中才安装 Rust + cargo 编译；本 job
@@ -2123,7 +2123,7 @@ jobs:
           enable-cache: 'false'
           # Pre-install flet-web 防止 Flet 启动时并发 pip install 触发 Windows 文件锁。
           extras: |
-            flet-web==1.1.4
+            flet-web==1.2.2
             pytest-playwright==0.8.0
 
       - name: Free disk space
@@ -2341,7 +2341,7 @@ jobs:
           python-version: '3.14'
           cache-key-prefix: uv-windows-py314
           extras: |
-            flet-web==1.1.4
+            flet-web==1.2.2
             pytest-playwright==0.8.0
 
       - name: Free disk space

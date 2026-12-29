@@ -17,7 +17,7 @@ from typing import Any
 
 import flet as ft
 
-from ui.components.flet_type_helpers import get_control_value, safe_on_change, safe_on_click
+from ui.components.flet_type_helpers import get_control_value, safe_on_change, safe_on_click, safe_on_select
 from ui.components.settings_widgets import DashboardCard, SectionHeader
 from ui.hooks import use_viewmodel
 from ui.i18n import I18n, get_observable_state
@@ -165,10 +165,6 @@ def SkillsTab(service: Any | None = None, user_scope: str = "local-desktop") -> 
     def _build_skill_list(current: SkillsSettingsState) -> ft.Control:
         if not current.loaded:
             return ft.Text(I18n.get("skills_not_loaded"), size=AppStyles.FONT_SIZE_BODY_SM, color=AppColors.WARNING)
-        if not current.rows:
-            return ft.Text(
-                I18n.get("skills_list_empty"), size=AppStyles.FONT_SIZE_BODY_SM, color=AppColors.TEXT_SECONDARY
-            )
         rows: list[ft.DataRow] = []
         for skill in current.rows:
             for version in skill.versions:
@@ -210,20 +206,45 @@ def SkillsTab(service: Any | None = None, user_scope: str = "local-desktop") -> 
                         ]
                     )
                 )
-        return ft.DataTable(
-            columns=[
-                ft.DataColumn(label=ft.Text(I18n.get("skills_col_name"))),
-                ft.DataColumn(label=ft.Text(I18n.get("skills_col_id"))),
-                ft.DataColumn(label=ft.Text(I18n.get("skills_col_version")), numeric=True),
-                ft.DataColumn(label=ft.Text(I18n.get("skills_col_state"))),
-                ft.DataColumn(label=ft.Text(I18n.get("skills_col_files")), numeric=True),
-                ft.DataColumn(label=ft.Text(I18n.get("skills_col_size"))),
-                ft.DataColumn(label=ft.Text("")),
-            ],
-            rows=rows,
-            heading_row_color=AppColors.TABLE_HEADER_BG,
-            border=ft.Border.all(1, AppColors.DIVIDER),
-            vertical_lines=ft.BorderSide(1, AppColors.DIVIDER),
+        # 1.2 起滚动引擎并入核心 ft.DataTable：scroll / fixed_top_rows / DataColumn.size
+        # 仅在 scroll 非空时生效，且必须处于有界高度容器；空态由 empty= 承载，
+        # 保留列结构（不再整块切换控件树）。
+        return ft.Container(
+            height=360,
+            content=ft.DataTable(
+                columns=[
+                    ft.DataColumn(label=ft.Text(I18n.get("skills_col_name")), size=ft.DataColumnSize.L),
+                    ft.DataColumn(label=ft.Text(I18n.get("skills_col_id")), size=ft.DataColumnSize.L),
+                    ft.DataColumn(
+                        label=ft.Text(I18n.get("skills_col_version")),
+                        numeric=True,
+                        size=ft.DataColumnSize.S,
+                    ),
+                    ft.DataColumn(label=ft.Text(I18n.get("skills_col_state")), size=ft.DataColumnSize.S),
+                    ft.DataColumn(
+                        label=ft.Text(I18n.get("skills_col_files")),
+                        numeric=True,
+                        size=ft.DataColumnSize.S,
+                    ),
+                    ft.DataColumn(label=ft.Text(I18n.get("skills_col_size")), size=ft.DataColumnSize.S),
+                    ft.DataColumn(label=ft.Text(""), width=200),
+                ],
+                rows=rows,
+                empty=ft.Container(
+                    content=ft.Text(
+                        I18n.get("skills_list_empty"),
+                        size=AppStyles.FONT_SIZE_BODY_SM,
+                        color=AppColors.TEXT_SECONDARY,
+                    ),
+                    alignment=ft.Alignment.CENTER,
+                ),
+                scroll=ft.ScrollMode.AUTO,
+                fixed_top_rows=1,
+                min_content_width=840,
+                heading_row_color=AppColors.TABLE_HEADER_BG,
+                border=ft.Border.all(1, AppColors.DIVIDER),
+                vertical_lines=ft.BorderSide(1, AppColors.DIVIDER),
+            ),
         )
 
     def _build_preview(current: SkillsSettingsState) -> ft.Control:
@@ -409,7 +430,7 @@ def SkillsTab(service: Any | None = None, user_scope: str = "local-desktop") -> 
                                 ft.dropdown.Option(key=kind, text=I18n.get(label_key))
                                 for kind, label_key in _KIND_LABEL_KEYS.items()
                             ],
-                            on_select=safe_on_change(_on_import_kind),
+                            on_select=safe_on_select(_on_import_kind),
                             disabled=state.busy,
                             **_input_style(),
                         ),

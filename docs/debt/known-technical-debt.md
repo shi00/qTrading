@@ -67,7 +67,7 @@
 | P3-Deps-PandasStubs-Lag | pandas 长期锁定 `<3.1`：pandas-stubs 最新 3.0.5.260914 未覆盖 pandas 3.1.0 类型面，升级会造成 stubs 与运行时版本错位 | P3 | ① pandas-stubs 发布 3.1.x（或覆盖 pandas 3.1 类型面的版本）时；② 或 pyright 在 pandas 3.1 上出现必须升级 stubs 才能消除的错误时 |
 | P3-Polars-Streaming-Order-Semantics | Polars 2.x 流式默认与严格化把错误从「显式异常」变为「结果不同」；行序仅在显式 `maintain_order` 处保证，当前靠各 lazy 管线末步显式 sort 兜底 | P3 | ① 新增 lazy 管线未在末步显式 sort，或新增依赖行序的断言/导出时；② 或 Polars 大版本升级再次调整流式/行序语义时；③ 或出现顺序相关的 Golden / 单测偶发不一致时 |
 | P3-Sidecar-macOS26-SDK-Constraint | theseus 的 PG 16.15.0 macOS 归档构建于 macOS 26.0 SDK、引用 `_strchrnul`，仅 macOS 26+ 可运行；sidecar release workflow 的 macOS job 依赖 `macos-26` runner | P3 | ① sidecar release workflow 触发且 macOS 构建/运行失败时；② 或需支持 macOS 26 以下版本时；③ 或 GitHub Actions `macos-26` 镜像变更时 |
-| P3-E2E-MockAssets-Provenance-Blocked | E2E 离线资产（`tests/e2e/mock_assets`，138 文件：116 woff2 / 8 js / 8 wasm / 6 symbols）缺来源 URL、engineRevision、Flet-Web 版本、包与资源摘要、许可证与 NOTICE、下载与变换方式，来源链 blocked | P3 | ① 新增/替换 mock_assets 资产时；② 或 Flet/CanvasKit 升级导致 engineRevision 变化时；③ 或合规审计启动时 |
+| P3-E2E-MockAssets-Provenance-Blocked | E2E 离线资产（`tests/e2e/mock_assets`，138 文件：117 woff2 / 18 canvaskit / 1 manifest.json / LICENSE / NOTICE）来源链部分闭合（manifest 已落 flet_web 版本、engineRevision、canvaskit 逐文件摘要与来源），字体分片上游许可文本与逐文件摘要仍 blocked | P3 | ① 新增/替换 mock_assets 资产时；② 或 Flet/CanvasKit 升级导致 engineRevision 变化时；③ 或合规审计启动时 |
 | P2-AgentDelivery-Residual-Facts | Agent 交付残留在事实层不可定位/不可区分：终态 manifest 不含暂存路径、回执无残留字段；`publish_claimed` 后可确证失败不持久化 `error_code`；`unknown` 落库失败未转译；XLSX 坏 XML 与非法控制字符未映射为回执；`_read_complete` 无页数上限；无文件 ID 卷整体拒绝交付 | P2 | ① F-02/F-05 交付 UI 接线时须补「残留/未确证」可视字段；② 或出现用户报告「文件可能已保存」但无法核对原因时；③ 或交付接入非 NTFS/ReFS 目标卷时 |
 | P2-AgentMCP-Residual-Risks | 共享 MCP 残余：HTTP/SSE 仅完成传输构造、未做真实往返实证；stdio 超限不保证以 `MCPBudgetExceeded` 原类型抵达调用方（诊断记录 `inbound_limit:<family>`）；`retention_bytes` 已接入计量但无释放/留存生命周期；remote 传输 `trust_limited` 须由 UI 如实标注 | P2 | ① E-02-5 剩余条目（HTTP/SSE 实证、retention 留存归属）在 F-04 接线前逐条收敛；② 或出现 remote 结果被呈现为「已验证」/留存累计误判超限时 |
 | P3-AgentSource-Residual-Risks | E-01 残余：`_json_safe` 将 NaN→null/Decimal→字符串后求摘要（理论上与 None 同摘要） | P3 | 扩到新解析格式需复用 `_json_safe` 摘要时先补类型标签，或出现摘要碰撞事故时 |
@@ -79,6 +79,7 @@
 | P3-AgentAttachment-CsvHeader-AppConfirm | `csv_header_confirmed` 仅由 `AttachmentExtractionRequest` 透传，APP/UI 无「用户确认表头」入口，默认 `False` → 不扣首条（偏严格，不少算/不丢数据） | P3 | ① 附件确认 UI/服务编排落地时；② 或出现用户已确认表头却仍被少算/多扣的实例时 |
 | P3-AgentAttachment-Openpyxl-PrivateSteps | XLSX 解析复刻 `load_workbook` 私有步骤，延迟导入 `openpyxl.reader.excel.ExcelReader` 与 `openpyxl.styles.stylesheet.apply_stylesheet`；已有容器前置预算保护 | P3 | ① openpyxl 主/次版本升级前；② 或出现受支持 XLSX 解析结构错乱/异常时 |
 | P3-AgentClarification-RestoreFailure | `data/persistence/daos/agent_dao.py` 的 `restore_clarification_consumption` 在补偿写入本身失败时，答复的 `answer_consumed_at` 已落定且未注入下一轮，当前仅记录脱敏 warning；极低概率下用户答复丢失 | P3 | 真实环境出现一次答复丢失即升级（补偿失败改为标记需人工干预或转重试队列） |
+| P3-Flet-GaugeChart-Deferred | Flet 1.2 升级方案「新能力蓝图」中的评分仪表盘项（`fch.GaugeChart` / `ScoreGaugeCard`）未落地：上游评分数据（`real_score_ratio` 等）缺失时回落为业务合法值（默认 1.0）而非 `None`，直接接仪表盘会把「未知」渲染成满格，违反 R21「缺失值伪装」；故本批只落净值渐变与 IC 极值直标两项 | P3 | ① 评分链路补齐可空语义（缺失 → `None`/哨兵）时；② 或明确定义「未知评分」的 UI 呈现规范（如 `--` 占位 + 说明文案）时 |
 | P3-AgentClarification-CancelNoRestore | `services/agent_service/main_turn.py` 的 `CancelledError` 路径直接上抛、不调用 `restore_clarification_consumption` 补偿，已消费答复保持消费态并依赖上层重试边界；取消后未重试即答复丢失 | P3 | 真实环境出现一次取消后答复丢失即升级；或上层重试边界取消/变更时 |
 
 ## 技术债清单
@@ -402,31 +403,31 @@ PR #291 触发 Windows 单测 CI 超时调查发现：main 分支最近一次成
 
 | 级别 | 一句话 | upgrade 触发条件 |
 |------|--------|------------------|
-| **P3-E2E-MockAssets-Provenance-Blocked** | E2E 离线资产（`tests/e2e/mock_assets`，138 文件：116 woff2 / 8 js / 8 wasm / 6 symbols）缺来源 URL、engineRevision、Flet-Web 版本、包与资源摘要、许可证与 NOTICE、下载与变换方式，来源链 blocked | ① 新增/替换 mock_assets 资产时；② 或 Flet/CanvasKit 升级导致 engineRevision 变化时；③ 或合规审计启动时 |
+| **P3-E2E-MockAssets-Provenance-Blocked** | E2E 离线资产（`tests/e2e/mock_assets`，138 文件：117 woff2 / 18 canvaskit / 1 manifest.json / LICENSE / NOTICE）来源链部分闭合（manifest 已落 flet_web 版本、engineRevision、canvaskit 逐文件摘要与来源），字体分片上游许可文本与逐文件摘要仍 blocked | ① 新增/替换 mock_assets 资产时；② 或 Flet/CanvasKit 升级导致 engineRevision 变化时；③ 或合规审计启动时 |
 
-**状态：blocked**（阻断原因：联网/可信离线来源未获批准；本条目只登记事实与边界，不构成来源或合规结论）
+**状态：blocked**（阻断原因：字体分片的上游许可全文/归属与逐文件摘要校验尚未闭合；canvaskit 侧来源与摘要已由 `manifest.json` 承载。本条目只登记事实与边界，不构成来源或合规结论）
 
 **Owner**：测试基础设施维护者（复核触发器：mock_assets 资产变更 / Flet 升级 / 合规审计启动）
 
 **产生背景与现状**
 
-D15-F09 检视发现：`tests/e2e/mock_assets/` 已提交 138 个二进制/前端资产。实测（2026-11-02，PowerShell `Get-ChildItem -Path tests/e2e/mock_assets -Recurse -File | Group-Object Extension`）：116 `.woff2` + 8 `.js` + 8 `.wasm` + 6 `.symbols`，总计 138；按目录为 `canvaskit/` 18（含 `chromium/`、`experimental_webparagraph/` 子目录及 `skwasm*` / `wimp*`）、`fonts/` 116、`rive/` 4（含 `wasm/`、`wasm_compatibility/` 子目录）。同目录按文件名扫描 `*LICEN*` / `*NOTICE*` / `*COPYING*` / `*.md` / `*.txt` / `*.json` 无命中，即目录内无本地 `LICENSE` / `NOTICE` / 来源 manifest。该资产位于 `tests/` 下，`AStockScreener.spec` 的 `datas` 未包含 `tests/`（`excludes` 亦含 `tests`），仅用于 E2E 离线化，不进入打包产物。
+D15-F09 检视发现：`tests/e2e/mock_assets/` 已提交 138 个二进制/前端资产。复核（2026-12-28，Flet 1.2 升级批次，`Get-ChildItem -Path tests/e2e/mock_assets -Recurse -File`）：117 `.woff2` + 18 canvaskit（6 `.js` + 6 `.wasm` + 6 `.symbols`）+ 1 `manifest.json` + 根目录 `LICENSE` / `NOTICE`，总计 138；按目录为 `canvaskit/` 12、`canvaskit/chromium/` 3、`canvaskit/webparagraph/` 3、`fonts/` 117、根目录 3。**Rive 子树已随 Flet 1.2 移除**（上游改为应用自身服务器提供，`main.dart.js` 命中数 0）。与 2026-11-02 初版相比，目录已补 `manifest.json`（含 `flet_web_version` / `engine_revision` / canvaskit 18 条 `sha256`+`size` / `sources`（来源与变换方式）/ `licenses` / 字体完整性校验豁免理由）与 `LICENSE` / `NOTICE`，来源链由「全缺」变为**部分闭合**。该资产位于 `tests/` 下，`AStockScreener.spec` 的 `datas` 未包含 `tests/`（`excludes` 亦含 `tests`），仅用于 E2E 离线化，不进入打包产物。
 
-缺失的六类字段（逐资产/逐批次均未建立）：
-1. 来源 URL：canvaskit/skwasm/wimp、Rive Native、Google Fonts 各资产的上游地址；
-2. `engineRevision`：URL 中的 Flutter Web Engine 版本段；获取口径见 [canvaskit-rendering-e2e-guide.md](../flet/canvaskit-rendering-e2e-guide.md) §1.1 与 [upgrade-checklist.md](../flet/upgrade-checklist.md) §3.4；
-3. Flet-Web 版本：承载 canvaskit/字体/渲染器资源的 `flet_web` 包版本（以 `pyproject.toml` 锁定的 `flet` 为准）；
-4. 包与资源摘要：`flet_web` 包摘要及每个资产的 SHA-256 等可核验摘要；
-5. 许可证与 NOTICE：Skia/CanvasKit、各字体族、Rive 运行时各自的上游许可文本与归属声明；
-6. 下载与变换方式：获取命令与重命名/裁剪/子目录保留等变换步骤，保证可复现。
+六类字段的当前状态（2026-12-28 复核；「已落」指可仓库内追踪，不等同合规结论）：
+1. 来源 URL：**已落**（manifest `sources`：canvaskit 系「PyPI wheel `flet-web` 的 `flet_web/web/canvaskit` 同版预装」+ 变换方式；字体为 `fonts.gstatic.com` 按 `main.dart.js` 分片同步，记录在 `NOTICE`）；Rive 已随 1.2 移除；
+2. `engineRevision`：**已落**（manifest `engine_revision`，E2E 启动期与当前安装包比对，不一致直接失败）；获取口径见 [canvaskit-rendering-e2e-guide.md](../flet/canvaskit-rendering-e2e-guide.md) §1.1 与 [upgrade-checklist.md](../flet/upgrade-checklist.md) §3.4；
+3. Flet-Web 版本：**已落**（manifest `flet_web_version`，同受启动期比对）；
+4. 包与资源摘要：**部分**（canvaskit 18 个资产逐文件 `sha256` + `size`；字体分片以 `digest_exempt_reason` 声明豁免——分片内容随 Google Fonts 滚动，逐文件摘要产生无意义噪声，改由 `find_missing_fonts` 做文件名完整性校验）；
+5. 许可证与 NOTICE：**部分**（`LICENSE` / `NOTICE` 已落 canvaskit 系来源与声明；字体族（Noto Sans SC 等）的上游许可全文与归属声明仍未落库）；
+6. 下载与变换方式：**已落**（manifest `sources.transform` + `NOTICE` 同步方式；字体由 `scripts/sync_e2e_fonts.py` 同步）。
 
-风险现状（拦截器与同步脚本的实际行为）：① `tests/e2e/conftest.py::_setup_canvaskit_intercept` 对 canvaskit/skwasm/wimp 按 basename 或 `chromium` / `experimental_webparagraph` 子目录路由，对 Rive 按 `wasm` / `wasm_compatibility` 子目录路由，字体仅按 URL 末尾 basename 路由；三者均未校验 URL 中的 `engineRevision`，也未校验本地内容摘要；② `tests/e2e/_font_urls.py::find_missing_fonts` 只校验本地 `*.woff2` 的 basename 集合是否覆盖 `main.dart.js` 解析出的文件名集合；③ `scripts/sync_e2e_fonts.py::_download_one` 对已存在且非空的文件直接跳过（仅 `--force` 重新下载），不记录下载来源、版本或摘要。故上游 revision 与本地文件不匹配时，拦截器仍可能静默以本地旧文件 fulfill。
+风险现状（拦截器与同步脚本的实际行为）：① `tests/e2e/conftest.py::_setup_canvaskit_intercept` 对 canvaskit/skwasm/wimp 按 basename 或 `chromium` / `webparagraph` 子目录路由，**Rive 分支已随 1.2 移除**；字体仍仅按 URL 末尾 basename 路由；② `tests/e2e/_font_urls.py::find_missing_fonts` 只校验本地 `*.woff2` 的 basename 集合是否覆盖 `main.dart.js` 解析出的文件名集合；③ `scripts/sync_e2e_fonts.py::_download_one` 对已存在且非空的文件直接跳过（仅 `--force` 重新下载），不记录下载来源、版本或摘要；④ 正向改善：`manifest.json` 的 `engine_revision` / `flet_web_version` 已在 E2E 启动期与当前安装包比对，不一致直接失败（不再静默降级），canvaskit 逐文件摘要由 `test_e2e_asset_manifest.py` 守护。故 canvaskit 侧的 revision/摘要错配已被阻断，字体侧仍可能静默以本地旧分片 fulfill。
 
 **边界声明**：不得把 `mock_assets` 下文件存在当来源审核，也不得据此声称资产已合规；文件存在、E2E 通过均不构成来源链闭合证据。
 
 **期望的最终解法**
 
-在批准的联网或可信离线来源下补齐六类字段并建立逐资产来源链：① 核对 8 个 JS 与 8 个 WASM 的配套关系（canvaskit 6 组 + Rive 2 组，`skwasm_heavy` / `skwasm` / `wimp` 与对应 `.symbols` 一并核对）；② 核对 116 个字体分片的上游许可与 NOTICE，字体 URL hash/版本与锁定的 `flet_web` 版本一致；③ 在拦截器与同步脚本中加入 revision/摘要校验：URL 中的 `engineRevision` 与本地记录不一致时必须明确失败（abort/报错），不得静默以本地旧文件替代；④ 产出仓库内可追踪的来源 manifest（含来源 URL、版本、摘要、许可证文件位置、下载/变换命令）。验收标准：① 六类字段对 138 个文件全部可追溯；② revision 不符场景有明确失败断言（单测或 E2E 用例）；③ 来源 manifest 与许可证/NOTICE 随资产同目录提交。解除条件：上述 ①~④ 完成且验收标准 ①~③ 全过后，方可将本条目由 blocked 改为可追踪/已闭合；在此之前保持 blocked。upgrade 触发条件：① 新增/替换 mock_assets 资产时；② 或 Flet/CanvasKit 升级导致 engineRevision 变化时；③ 或合规审计启动时。
+在批准的联网或可信离线来源下补齐剩余字段并闭合字体侧来源链：① 核对 6 个 canvaskit 系 JS 与 6 个 WASM 的配套关系（`canvaskit` / `chromium` / `webparagraph` 三组 + `skwasm_heavy` / `skwasm` / `wimp`，与对应 `.symbols` 一并核对；摘要已由 manifest 承载）；② 核对 117 个字体分片的上游许可与归属声明并落库（OFL 全文 / 归属），字体 URL hash/版本与锁定的 `flet_web` 版本一致；③ 在字体同步侧加入 revision/摘要校验：所需分片集合或 `flet_web` 版本与本地记录不一致时必须明确失败（abort/报错），不得静默以本地旧分片替代；④ 维持来源 manifest 与 `LICENSE` / `NOTICE` 随资产同目录提交，并随资产变更同步再生成。验收标准：① 六类字段对 138 个文件全部可追溯（含字体许可与摘要豁免依据）；② revision 不符场景有明确失败断言（单测或 E2E 用例，canvaskit 侧已具备）；③ 来源 manifest 与许可证/NOTICE 随资产同目录提交且被门禁守护。解除条件：上述 ①~④ 完成且验收标准 ①~③ 全过后，方可将本条目由 blocked 改为可追踪/已闭合；在此之前保持 blocked（字体侧未闭合）。upgrade 触发条件：① 新增/替换 mock_assets 资产时；② 或 Flet/CanvasKit 升级导致 engineRevision 变化时；③ 或合规审计启动时。
 
 ### UI 表现层（MVVM/单例/可访问性）
 

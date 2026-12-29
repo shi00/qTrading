@@ -431,6 +431,13 @@ class TestResolveShortcut:
         assert _resolve_shortcut(self._event("Digit3", ctrl=True)) == "tab:2"
         assert _resolve_shortcut(self._event("Numpad3", ctrl=True)) == "tab:2"
 
+    def test_numpad_space_variant_maps_to_tab_action(self):
+        """Flutter 上报的小键盘键名带空格 ("Numpad 1".."Numpad 7"), 归一后同样命中导航项。"""
+        from ui.app_layout import _resolve_shortcut
+
+        for position in range(1, 8):
+            assert _resolve_shortcut(self._event(f"Numpad {position}", ctrl=True)) == f"tab:{position - 1}"
+
     def test_ctrl_f_maps_to_focus_action(self):
         """Ctrl+F (含 KeyF 变体) → "focus_nav"。"""
         from ui.app_layout import _resolve_shortcut

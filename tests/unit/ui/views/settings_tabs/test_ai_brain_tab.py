@@ -339,7 +339,7 @@ def _walk_all_controls(root: Any) -> list:
                 if x is not None:
                     _walk(x)
         elif isinstance(c, ft.Control):
-            for attr in ("controls", "content"):
+            for attr in ("controls", "content", "empty"):
                 children = getattr(c, attr, None)
                 if isinstance(children, list):
                     for x in children:
@@ -383,7 +383,7 @@ def _get_buttons(env: dict) -> list[Any]:
                 if x is not None:
                     _walk(x)
         elif isinstance(c, ft.Control):
-            for attr in ("controls", "content"):
+            for attr in ("controls", "content", "empty"):
                 children = getattr(c, attr, None)
                 if isinstance(children, list):
                     for x in children:
@@ -1491,6 +1491,11 @@ class TestEgressPanelLoadedBranches:
         assert "i18n[egress_empty]" in values, "已加载且真实空表应显示空态文案"
         assert "i18n[egress_session_indicator]" in values, "已加载时应显示真实会话计数"
         assert "i18n[ds_not_checked]" not in values, "已加载后不应再显示未检查"
+        # 空态保留列结构：今日/本月两张表都在，rows 为空且 empty= 承载文案
+        tables = [c for c in _walk_all_controls(env["result"]) if isinstance(c, ft.DataTable)]
+        assert len(tables) == 2
+        assert all(table.rows == [] and table.empty is not None for table in tables)
+        assert all(table.scroll == ft.ScrollMode.AUTO and table.fixed_top_rows == 1 for table in tables)
 
     def test_loaded_zero_session_count_is_factual_zero(self, ai_brain_tab_env) -> None:
         """loaded=True + 空 rows + count=0 → 事实零可如实呈现（R21 允许已核实的 0）。"""

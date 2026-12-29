@@ -67,6 +67,8 @@ def _walk(control: Any) -> Iterator[Any]:
             yield from _walk(column)
         for row in control.rows:
             yield from _walk(row)
+        if control.empty is not None:
+            yield from _walk(control.empty)
     elif isinstance(control, ft.DataColumn):
         label = control.label
         if label is not None:
@@ -159,6 +161,47 @@ def test_comparison_table_renders_one_row_per_subject() -> None:
     tables = [node for node in _walk(control) if isinstance(node, ft.DataTable)]
     assert len(tables) == 1
     assert len(tables[0].rows) == 2
+
+
+def test_comparison_table_uses_core_scroll_contract() -> None:
+    """核心 DataTable 滚动契约：AUTO + 吸顶 + 内容最小宽度 + 有界高度容器。"""
+
+    control = render_once(make_component(MultiSubjectResearchPanel, state=_missing_state(), **_callbacks()))
+
+    table = [node for node in _walk(control) if isinstance(node, ft.DataTable)][0]
+    assert table.scroll == ft.ScrollMode.AUTO
+    assert table.fixed_top_rows == 1
+    assert table.min_content_width == 640
+    assert any(
+        isinstance(node, ft.Container) and node.height == 320 and node.content is table for node in _walk(control)
+    )
+
+
+def test_empty_comparison_keeps_table_with_empty_slot() -> None:
+    """空对照结果保留列结构：empty= 承载空态，不整块切换控件树。"""
+
+    from dataclasses import replace as dataclass_replace
+
+    base = _missing_state()
+    assert base.comparison is not None
+    empty_comparison = SubjectComparison(
+        rows=(),
+        status=base.comparison.status,
+        missing_objects=(),
+    )
+    control = render_once(
+        make_component(
+            MultiSubjectResearchPanel,
+            state=dataclass_replace(base, comparison=empty_comparison),
+            **_callbacks(),
+        )
+    )
+
+    table = [node for node in _walk(control) if isinstance(node, ft.DataTable)][0]
+    assert table.rows == []
+    assert isinstance(table.empty, ft.Container)
+    assert isinstance(table.empty.content, ft.Text)
+    assert table.empty.content.value == "agent_multi_subject_no_rows"
 
 
 def test_rows_are_subject_comparison_rows() -> None:

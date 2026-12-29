@@ -37,8 +37,6 @@ def mock_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (root / "canvaskit" / "canvaskit.wasm").write_bytes(b"wasm-bytes")
     (root / "canvaskit" / "chromium").mkdir()
     (root / "canvaskit" / "chromium" / "canvaskit.js").write_bytes(b"js-bytes")
-    (root / "rive" / "wasm").mkdir(parents=True)
-    (root / "rive" / "wasm" / "rive.wasm").write_bytes(b"rive-bytes")
     write_manifest(root)
     return root
 
@@ -62,7 +60,6 @@ def test_build_manifest_records_version_and_revision(mock_root: Path) -> None:
     assert {entry["path"] for entry in data["assets"]} == {
         "canvaskit/canvaskit.wasm",
         "canvaskit/chromium/canvaskit.js",
-        "rive/wasm/rive.wasm",
     }
     assert all(len(entry["sha256"]) == 64 for entry in data["assets"])
 
@@ -90,9 +87,9 @@ def test_digest_mismatch_is_reported(mock_root: Path) -> None:
 
 
 def test_missing_asset_is_reported(mock_root: Path) -> None:
-    (mock_root / "rive" / "wasm" / "rive.wasm").unlink()
+    (mock_root / "canvaskit" / "chromium" / "canvaskit.js").unlink()
     problems = verify_assets(mock_root)
-    assert any("资产缺失" in p and "rive.wasm" in p for p in problems)
+    assert any("资产缺失" in p and "canvaskit.js" in p for p in problems)
 
 
 def test_path_traversal_entry_is_rejected(mock_root: Path) -> None:
@@ -122,7 +119,6 @@ def test_build_manifest_ignores_unmanaged_trees(mock_root: Path) -> None:
     assert [entry["path"] for entry in data["assets"]] == [
         "canvaskit/canvaskit.wasm",
         "canvaskit/chromium/canvaskit.js",
-        "rive/wasm/rive.wasm",
     ]
     assert "fonts" in data
 

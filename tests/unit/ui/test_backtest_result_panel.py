@@ -20,11 +20,12 @@ import flet as ft
 import flet_charts as fch
 import polars as pl
 import pytest
-from flet_datatable2 import DataTable2
 
 from strategies.backtest.config import BacktestConfig, BacktestResult
 from ui.components.backtest.backtest_result_panel import (
+    _MONTHLY_TABLE_MIN_WIDTH,
     _TRADES_PAGE_SIZE,
+    _TRADES_TABLE_MIN_WIDTH,
     BacktestResultPanel,
     _build_chart_summary,
     _build_empty_content,
@@ -710,6 +711,19 @@ class TestBuildNavChart:
         assert isinstance(container, ft.Container)
         assert isinstance(container.content, ft.Text)
 
+    def test_build_nav_chart_uses_gradient_area_under_strategy_line(self) -> None:
+        """flet-charts 1.2：策略净值曲线下方渐变面积（WHOLE_CHART + LinearGradient）。"""
+        with patch("ui.components.backtest.backtest_result_panel.I18n.get") as mock_i18n:
+            mock_i18n.return_value = "mock_text"
+            container = _build_nav_chart((1_000_000.0, 1_010_000.0))
+
+        chart = container.content.controls[1]
+        assert isinstance(chart, fch.LineChart)
+        strategy_data = next(data for data in chart.data_series if data.gradient_area is not None)
+        assert strategy_data.gradient_area == fch.LineChartGradientArea.WHOLE_CHART
+        assert isinstance(strategy_data.below_line_gradient, ft.LinearGradient)
+        assert strategy_data.below_line_gradient.colors[0] != strategy_data.below_line_gradient.colors[1]
+
 
 class TestBuildTradesTable:
     """_build_trades_table 纯函数单测。"""
@@ -1020,6 +1034,17 @@ class TestBuildIcChart:
         assert isinstance(container, ft.Container)
         assert isinstance(container.content, ft.Text)
 
+    def test_build_ic_chart_labels_only_extremes(self, sample_result: BacktestResult) -> None:
+        """flet-charts 1.2：只给正/负 IC 极值柱直标数值，避免密集柱标签重叠。"""
+        with patch("ui.components.backtest.backtest_result_panel.I18n.get") as mock_i18n:
+            mock_i18n.return_value = "mock_text"
+            container = _build_ic_chart((0.01, -0.05, 0.03), ("2024-01", "2024-02", "2024-03"))
+
+        chart = container.content
+        assert isinstance(chart, fch.BarChart)
+        labelled = {group.x: group.rods[0].label.text for group in chart.groups if group.rods[0].label is not None}
+        assert labelled == {1: "-0.05", 2: "+0.03"}, "仅负向最小值与正向最大值柱带直标"
+
     def test_build_ic_chart_no_result(self) -> None:
         with patch("ui.components.backtest.backtest_result_panel.I18n.get") as mock_i18n:
             mock_i18n.return_value = "mock_text"
@@ -1277,8 +1302,8 @@ class TestBuildMonthlyTable:
         assert negative[3].color == AppColors.DOWN_GREEN
 
 
-class TestDataTable2Migration:
-    """P1-03: 月度表/成交表迁移到 DataTable2（sticky header + 双向滚动）。
+class TestScrollableTableMigration:
+    """P1-03 / Flet 1.2: 月度表/成交表使用核心 ft.DataTable(scroll=...)（sticky header + 双向滚动）。
 
     - 长周期月度表（60 个月）末行必须可渲染，不被 TabBarView 裁切；
     - 表格须固定表头（fixed_top_rows=1）且 expand=True（否则行不构建）；
@@ -1297,29 +1322,36 @@ class TestDataTable2Migration:
             for i in range(count)
         )
 
-    def test_monthly_60_rows_uses_datatable2_and_last_row_renderable(self) -> None:
+    def test_monthly_60_rows_uses_scrollable_table_and_last_row_renderable(self) -> None:
         stats = self._monthly_stats(60)
         container = _build_monthly_table(stats)
 
         table = container.content
-        assert isinstance(table, DataTable2)
+        assert isinstance(table, ft.DataTable)
         assert table.expand is True
         assert table.fixed_top_rows == 1
+        # 核心滚动模式 + 等高行 + 内容最小宽度（取代 DataTable2 的 min_width/data_row_height）
+        assert table.scroll == ft.ScrollMode.AUTO
+        assert table.min_content_width == _MONTHLY_TABLE_MIN_WIDTH
+        assert table.data_row_min_height == table.data_row_max_height
         assert len(table.rows) == 60
         # 末行（2028-12）必须存在于渲染结果中（长周期不再被裁切）
         last_row = table.rows[-1]
         assert last_row.cells[0].content.value == "2028-12"
         assert last_row.cells[0].content.color == AppColors.TEXT_PRIMARY
 
-    def test_trades_200_rows_uses_datatable2_with_sticky_header(self) -> None:
+    def test_trades_200_rows_uses_scrollable_table_with_sticky_header(self) -> None:
         container = _build_trades_table(_make_trades(200), 0, MagicMock())
 
         assert isinstance(container.content, ft.Column)
         table = container.content.controls[0]
-        assert isinstance(table, DataTable2)
+        assert isinstance(table, ft.DataTable)
         assert table.expand is True
         assert table.fixed_top_rows == 1
-        # 分页切片：首页 50 行（内部滚动由 DataTable2 承载，表头固定）
+        assert table.scroll == ft.ScrollMode.AUTO
+        assert table.min_content_width == _TRADES_TABLE_MIN_WIDTH
+        assert table.data_row_min_height == table.data_row_max_height
+        # 分页切片：首页 50 行（内部滚动由 ft.DataTable.scroll 承载，表头固定）
         assert len(table.rows) == _TRADES_PAGE_SIZE
         assert table.rows[0].cells[1].content.value == "OLD00000.SZ"
 
@@ -1331,11 +1363,11 @@ class TestDataTable2Migration:
         monkeypatch.setattr("ui.components.backtest.backtest_result_panel.is_e2e_mode", lambda: e2e)
 
         monthly = _build_monthly_table(self._monthly_stats(2)).content
-        assert isinstance(monthly, DataTable2)
+        assert isinstance(monthly, ft.DataTable)
         assert monthly.build_rows_on_demand is expected
 
         trades = _build_trades_table(_make_trades(2), 0, MagicMock()).content.controls[0]
-        assert isinstance(trades, DataTable2)
+        assert isinstance(trades, ft.DataTable)
         assert trades.build_rows_on_demand is expected
 
 

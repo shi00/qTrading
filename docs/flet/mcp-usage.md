@@ -110,6 +110,15 @@ flet-mcp 是 Flet 0.86+ 官方提供的独立 PyPI 包（非 `flet` CLI 子命�
 调用 find_icon(query="delete") → 返回 Icons.DELETE / Icons.DELETE_OUTLINE / Icons.REMOVE 等
 ```
 
+**场景 4**：确认 1.2 的响应式/滚动表格 API 是否可用（`use_page_size` 的 selector 契约、`DataTable` 滚动属性集）。
+
+```
+调用 内部 API：ApiStore().module_exports('flet') 是否含 use_page_size
+调用 内部 API：ApiStore().init_params('flet','DataTable') 是否含 scroll / min_content_width / fixed_top_rows / empty
+```
+
+两者均为 True 时，才可按下述契约写代码：`ft.use_page_size(lambda size: size.width < 600)` 的 selector **必须返回离散值**（布尔/档位），且滚动 `ft.DataTable` 必须处于有界高度容器（见 [upgrade-checklist.md §1](./upgrade-checklist.md)）。
+
 ### 3.4 与项目契约的优先级
 
 flet-mcp 返回的是 **api.json 中版本特定的 Flet 官方 API 信息**（构建时快照，非运行时反射，仅覆盖 Flet 官方包符号；[`ui/hooks.py`](../../ui/hooks.py) 的 `use_viewmodel` 等项目自建 hook 不在 `api.json` 收录范围内，其核验来源分流见 [§2](#2-何时使用-flet-mcp触发条件)），项目契约（`v1-api-constraints.md` / `project-differences.md`）可能在此基础上进一步约束用法（如 `ft.use_effect` 统一用显式 `cleanup=` 参数而非 setup 返回值）。**项目契约优先**，flet-mcp 用于验证 Flet 原生 API 存在性与签名，不用于覆盖项目契约。
@@ -145,8 +154,8 @@ flet-mcp 返回的是 **api.json 中版本特定的 Flet 官方 API 信息**（�
 **调用方式**（示例，实测于当前锁定版本）：
 
 ```python
-python -c "from flet_mcp.api_store import ApiStore; s=ApiStore(); print('DataTable' in (s.module_exports('flet') or set())); print('build_rows_on_demand' in (s.init_params('flet','DataTable') or set())); print('build_rows_on_demand' in (s.settable_attrs('flet','DataTable') or set()))"
-# 输出: True / True / True
+python -c "from flet_mcp.api_store import ApiStore; s=ApiStore(); p=s.init_params('flet','DataTable') or set(); print('DataTable' in (s.module_exports('flet') or set())); print(sorted({'scroll','min_content_width','fixed_top_rows','build_rows_on_demand','empty'} - p) or 'all-present'); print('build_rows_on_demand' in (s.settable_attrs('flet','DataTable') or set()))"
+# 输出: True / all-present / True
 ```
 
 **与 §3.2 的分工**：`get_api` 回答「这个符号长什么样」（事件、方法、docstring）；四个内省方法回答「这个模块/类/枚举有没有这个名/参数/属性」。二者结论冲突时以 `get_api` 的完整条目为准，并按 §4 回写 `api-verification-template.md`。
@@ -179,7 +188,7 @@ python -c "from flet_mcp.api_store import ApiStore; s=ApiStore(); print('DataTab
 
 **当前目标版本**：flet-mcp 与 flet 主包锁步（`pyproject.toml` 中主包与 MCP 包以 `==` 同版本锁定，本机 `pip list` 实测各包一致；具体版本号以 `pyproject.toml` 为准）
 
-**最近一次验证**：2026-11-29（flet / flet-mcp 的精确观察版本见 [api-verification-template.md](./api-verification-template.md) 的 2026-11-29 patch 升级核验记录，该记录为同批次实测证据；fastmcp 为间接依赖未显式锁定）
+**最近一次验证**：2026-12-28（flet / flet-mcp 的精确观察版本见 [api-verification-template.md](./api-verification-template.md) 的 2026-12-28 1.1 → 1.2 升级核验记录，该记录为同批次实测证据；fastmcp 为间接依赖未显式锁定）
 
 **验证命令与结果**：
 
@@ -215,6 +224,6 @@ venv/Scripts/python.exe -c "from flet_mcp import mcp; mcp.run()"
 # 预期：进程启动后阻塞等待 stdin 输入，不报错即通过（Ctrl+C 退出）
 ```
 
-**结论**：§3.2 工具清单签名准确，§3.3 场景 1/2 示例返回值与文档描述一致。§3.1 启动命令 `python -c "from flet_mcp import mcp; mcp.run()"` 验证可用（2026-07-24 补充；2026-09-19 于 flet/flet-mcp 1.0 实际锁定版本下复验通过：服务器 `mcp.name == flet-mcp` 可加载、`Dropdown.on_select` 事件存在、`Icons.DELETE/ARROW_BACK` 成员存在；2026-09-23 于 flet/flet-mcp 最新锁定版本（见 `pyproject.toml`，1.0 系列 patch）下复验通过：`mcp.name == flet-mcp`、`ApiStore.get('Dropdown')` 的 events 含 `on_select`、`enum_has_member(Icons.DELETE/ARROW_BACK)` 均 True，patch 升级无 API 漂移；2026-10-29 于 flet/flet-mcp 1.0 系列下一 patch 版本（升级批次 D6.3，版本见 `pyproject.toml`）下复验通过：`mcp.name == flet-mcp`、`ApiStore.get('Dropdown', query='on_select')` 的 events 仅含 `on_select`、`enum_member_names('Icons')` 含 `DELETE`/`ARROW_BACK`，工具签名与本节描述一致；2026-11-29 于 flet/flet-mcp 1.1 系列 patch 版本（版本以 `pyproject.toml` 为准）下复验通过：`mcp.name == flet-mcp`、`ApiStore.get('Dropdown', query='on_select')` 的 events 仅含 `on_select`、`enum_member_names('Icons')` 含 `DELETE`/`ARROW_BACK`，工具签名与本节描述一致）。
+**结论**：§3.2 工具清单签名准确，§3.3 场景 1/2 示例返回值与文档描述一致。§3.1 启动命令 `python -c "from flet_mcp import mcp; mcp.run()"` 验证可用（2026-07-24 补充；2026-09-19 于 flet/flet-mcp 1.0 实际锁定版本下复验通过：服务器 `mcp.name == flet-mcp` 可加载、`Dropdown.on_select` 事件存在、`Icons.DELETE/ARROW_BACK` 成员存在；2026-09-23 于 flet/flet-mcp 最新锁定版本（见 `pyproject.toml`，1.0 系列 patch）下复验通过：`mcp.name == flet-mcp`、`ApiStore.get('Dropdown')` 的 events 含 `on_select`、`enum_has_member(Icons.DELETE/ARROW_BACK)` 均 True，patch 升级无 API 漂移；2026-10-29 于 flet/flet-mcp 1.0 系列下一 patch 版本（升级批次 D6.3，版本见 `pyproject.toml`）下复验通过：`mcp.name == flet-mcp`、`ApiStore.get('Dropdown', query='on_select')` 的 events 仅含 `on_select`、`enum_member_names('Icons')` 含 `DELETE`/`ARROW_BACK`，工具签名与本节描述一致；2026-11-29 于 flet/flet-mcp 1.1 系列 patch 版本（版本以 `pyproject.toml` 为准）下复验通过：`mcp.name == flet-mcp`、`ApiStore.get('Dropdown', query='on_select')` 的 events 仅含 `on_select`、`enum_member_names('Icons')` 含 `DELETE`/`ARROW_BACK`，工具签名与本节描述一致；2026-12-28 于 flet/flet-mcp 1.2 系列（版本以 `pyproject.toml` 为准）下复验通过：`mcp.name == flet-mcp`、`ApiStore.module_exports('flet')` 含 `DataTable` 且**不含** `DataTable2`（独立包 `flet-datatable2` 已弃用移除）、`ApiStore.init_params('flet','DataTable')` 含 `scroll` / `min_content_width` / `data_row_min_height` / `data_row_max_height` / `fixed_top_rows` / `build_rows_on_demand` / `fixed_left_columns`（§3.6 内省方法可用性同批复验），工具签名与本节描述一致）。
 
 **复验触发器**：flet-mcp 包版本变化 / flet 主包版本变化 / fastmcp 版本变化（间接依赖，未显式锁定）/ mcp-usage.md §3.1、§3.2、§3.3、§3.6 或 §5 修改时，应按上述命令重新执行 smoke test 并更新本节记录。

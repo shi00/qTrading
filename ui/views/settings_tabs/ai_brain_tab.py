@@ -944,8 +944,8 @@ def AIBrainTab(show_snack_callback: Callable) -> ft.Container:
     # UIV-AI-01 (R21): loaded=False（初始未加载 / 读取失败）时审计状态未核实，
     # 显示「未检查」提示而非空态文案与确定的零计数，避免用户把未核实状态误读为
     # 「暂无外发」；仅 loaded=True 时才依据 rows 呈现真实空表或聚合表。
-    def _build_egress_table(dest_rows: Sequence[EgressAggRow], loaded: bool) -> ft.DataTable | ft.Column:
-        """构造今日/本月聚合表; 空 rows 时以空态文案替代表格。"""
+    def _build_egress_table(dest_rows: Sequence[EgressAggRow], loaded: bool) -> ft.Control:
+        """构造今日/本月聚合表; 空 rows 时经 empty= 呈现空态（列结构保留）。"""
         if not loaded:
             return ft.Column(
                 [
@@ -957,21 +957,18 @@ def AIBrainTab(show_snack_callback: Callable) -> ft.Container:
                 ],
                 spacing=4,
             )
-        if not dest_rows:
-            return ft.Column(
-                [
-                    ft.Text(
-                        I18n.get("egress_empty"),
-                        size=AppStyles.FONT_SIZE_BODY_SM,
-                        color=AppColors.TEXT_SECONDARY,
-                    ),
-                ],
-                spacing=4,
-            )
         columns = [
-            ft.DataColumn(label=ft.Text(I18n.get("egress_dest_col"))),
-            ft.DataColumn(label=ft.Text(I18n.get("egress_count_col")), numeric=True),
-            ft.DataColumn(label=ft.Text(I18n.get("egress_bytes_col")), numeric=True),
+            ft.DataColumn(label=ft.Text(I18n.get("egress_dest_col")), size=ft.DataColumnSize.L),
+            ft.DataColumn(
+                label=ft.Text(I18n.get("egress_count_col")),
+                numeric=True,
+                size=ft.DataColumnSize.S,
+            ),
+            ft.DataColumn(
+                label=ft.Text(I18n.get("egress_bytes_col")),
+                numeric=True,
+                size=ft.DataColumnSize.S,
+            ),
         ]
         rows = [
             ft.DataRow(
@@ -983,13 +980,29 @@ def AIBrainTab(show_snack_callback: Callable) -> ft.Container:
             )
             for r in dest_rows
         ]
-        return ft.DataTable(
-            columns=columns,
-            rows=rows,
-            heading_row_color=AppColors.TABLE_HEADER_BG,
-            data_row_color={ft.ControlState.HOVERED: AppColors.TABLE_ROW_HOVER},
-            border=ft.Border.all(1, AppColors.DIVIDER),
-            vertical_lines=ft.BorderSide(1, AppColors.DIVIDER),
+        # 1.2 起滚动引擎并入核心 ft.DataTable：scroll/吸顶需有界高度容器；空态用 empty=
+        # （loaded=True 且 rows 为空才出现，仍与「未检查」严格区分，R21）。
+        return ft.Container(
+            height=200,
+            content=ft.DataTable(
+                columns=columns,
+                rows=rows,
+                empty=ft.Container(
+                    content=ft.Text(
+                        I18n.get("egress_empty"),
+                        size=AppStyles.FONT_SIZE_BODY_SM,
+                        color=AppColors.TEXT_SECONDARY,
+                    ),
+                    alignment=ft.Alignment.CENTER,
+                ),
+                scroll=ft.ScrollMode.AUTO,
+                fixed_top_rows=1,
+                min_content_width=480,
+                heading_row_color=AppColors.TABLE_HEADER_BG,
+                data_row_color={ft.ControlState.HOVERED: AppColors.TABLE_ROW_HOVER},
+                border=ft.Border.all(1, AppColors.DIVIDER),
+                vertical_lines=ft.BorderSide(1, AppColors.DIVIDER),
+            ),
         )
 
     # UIV-AI-01 (R21): 会话计数同按 loaded 分流——未核实时不呈现确定的零计数。

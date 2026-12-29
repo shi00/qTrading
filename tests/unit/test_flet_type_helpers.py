@@ -134,10 +134,13 @@ class TestGetControlAttr:
     """get_control_attr: 安全访问任意属性 (getattr 不带默认)."""
 
     def test_returns_selected_attribute(self) -> None:
-        """访问 SegmentedButton.selected."""
-        seg = ft.SegmentedButton(segments=[], selected=["a"])
+        """访问 SegmentedButton.selected (Flet 1.2 起类型为 set[str])."""
+        seg = ft.SegmentedButton(
+            segments=[ft.Segment(value="a", label=ft.Text("A"))],
+            selected={"a"},
+        )
         result = get_control_attr(seg, ft.SegmentedButton, "selected")
-        assert result == ["a"]
+        assert result == {"a"}
 
     def test_raises_attribute_error_when_attr_missing(self) -> None:
         """属性不存在 → 抛 AttributeError (getattr 不带默认值).

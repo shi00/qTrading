@@ -50,6 +50,31 @@
 
 ## 历史核验记录
 
+### Flet 1.1.4 → 1.2.2 minor 升级核验 @ 1.2 系列 (2026-12-28)
+
+- **API**: ① 表格面：核心 `ft.DataTable(scroll=)` / `DataColumn(width=)` / `DataRow` 取代 `flet-datatable2` 的 `DataTable2` / `DataColumn2` / `DataRow2`，含 `min_content_width` / `data_row_min_height` / `data_row_max_height` / `fixed_top_rows` / `build_rows_on_demand` / `fixed_left_columns`；② `ft.SegmentedButton.selected` 类型收窄；③ 既有 V1 声明式面（`use_dialog` / `Dropdown.on_select` / `use_effect(cleanup=)` / `use_viewmodel` / `Router` / `DialogControl` 子类）回归；④ E2E 离线资源契约（canvaskit / skwasm / wimp / webparagraph，rive 已移除）
+- **锁定版本**: Flet 1.2.2（worktree 隔离 venv 实测：`flet` / `flet-desktop` / `flet-charts` / `flet-code-editor` / `flet-mcp` / `flet-web` 六包均为 1.2.2；`flet-datatable2` 已卸载）
+- **观察摘要**: 1.1 → 1.2 跨四个上游发布（内置 Flutter 3.47.9 → 3.50.4），滚动表格引擎并入核心 `ft.DataTable` 且 `flet-datatable2` 弃用移除；`SegmentedButton.selected` 由 `list[str]` 收窄为 `set[str]`；`DataTable` 行高拆为 `data_row_min_height` / `data_row_max_height`，内容宽度参数为 `min_content_width`；`main.dart.js` 不再引用 `@rive-app/flutter-native-wasm`（命中 0）。
+- **核验来源**:
+  - flet-mcp 1.2.2 运行期：`flet_mcp.mcp.name == "flet-mcp"`；`ApiStore.module_exports('flet')` 含 `DataTable` 且**不含** `DataTable2`；`ApiStore.init_params('flet','DataTable')` 命中 `scroll` / `min_content_width` / `data_row_min_height` / `data_row_max_height` / `fixed_top_rows` / `build_rows_on_demand` / `fixed_left_columns`
+  - 运行期 dataclass 取证：`ft.SegmentedButton.selected` 注解为 `Annotated[set[str], ClientPolicy.WRITABLE, ClientPolicy.ENABLED_ONLY]`，`ft.SegmentedButton(segments=[]).selected` 实测 `set()`
+  - 项目单元测试（1.2.2 实跑，`-p no:randomly`）：表格迁移组 `test_datatable2_table` / `test_backtest_result_panel` / `test_data_view_contract` / `test_verify_versions` / `test_ci_flet_pin_consistency` **373 passed**；E2E 资产组 `test_e2e_asset_manifest` / `test_anchor_page_identifier_locator` / `test_anchor` / `test_flet_type_helpers` + 前两组 **404 passed**；`test_e2e_asset_manifest` 复跑 **11 passed**
+  - 静态门禁：`ruff check ui tests scripts` All checks passed；`pyright --pythonpath <worktree>/.venv/Scripts/python.exe` **0 errors / 16 warnings**（均为既有告警）
+  - E2E 资源取证：engineRevision `89c39edf…` → `9cd60c2018612c4602571f959abc20236181c996`，`tests/e2e/mock_assets/canvaskit/` 全量重同步（18 文件）；`manifest.json` 重建为 `flet_web_version=1.2.2` + 新 revision + 18 条 `sha256`/`size`；`rive/` 子树与拦截分支移除，`MANAGED_TREES=("canvaskit",)`；字体由 `sync_e2e_fonts.py` 同步（新增 1 片 CJK 分片 / 跳过 103 / 失败 0 / 总计 117）
+  - **本地未运行（不得视为已通过）**: E2E 冒烟（Playwright + 浏览器）、PyInstaller 打包实测、Windows 中文拼音 IME 真机冒烟、暗/亮双主题视觉基线、远端 CI 门禁、「`rows=[]` + `scroll` + `fixed_top_rows=1` + `empty=`」组合的真实引擎空态渲染（5 处固定高度表格的默认形态，仅单测覆盖；已由 CI `e2e-tests-windows` 的设置类分片间接跑通非空态路径）
+- **项目结论**: 继续使用
+  - 理由: 表格迁移为行为等价迁移（公开参数契约不变，行 anchor / hover / 列宽拖拽 / sticky header 契约逐项保留并有单测守护）；分段按钮按集合语义改造后类型收窄通过；既有 V1 声明式面签名无漂移；资源层按新 engineRevision 重同步且 manifest 重建完成。
+- **需更新文件**:
+  - [x] `docs/flet/api-verification-template.md`（本核验记录）
+  - [x] `docs/flet/v1-api-constraints.md`（新增「V1 系列内 minor 升级即爆项（1.1 → 1.2）」表）
+  - [x] `docs/flet/project-differences.md`（§4.12 重写为原生 `ft.DataTable` 适配层、新增 §4.13、最后验证日期 → 2026-12-28）
+  - [x] `docs/flet/upgrade-checklist.md`（§1 表格/分段按钮/子包清单检查项、§1.1 锁步包自检、§3.6 Rive 结论）
+  - [x] `docs/flet/mcp-usage.md` §6（复验记录与日期）
+  - [x] `pyproject.toml` + `requirements*.txt` + `AStockScreener.spec` + `scripts/verify_versions.py` + CI `flet-web` pin
+  - [x] `ui/components/datatable2_table.py` / `ui/components/backtest/backtest_result_panel.py` / `ui/views/screener_view.py`
+  - [x] `docs/debt/known-technical-debt.md`（E2E 离线资产条目按新资产构成复核）
+- **核验人**: UI 维护者（Flet 1.2 升级批次）
+
 ### Flet 1.1.4 patch 升级核验 @ 1.1 系列 (2026-11-29)
 
 - **API**: 本项目实际使用的 V1 面逐项核验——`use_dialog` / `Dropdown.on_select` / `use_effect(cleanup=)` / `use_viewmodel(factory=, vm=)` / `Router` / `Route` / `DialogControl` 子类（`AlertDialog` / `DatePicker` / `TimePicker` / `SnackBar` / `Banner` / `BottomSheet`）

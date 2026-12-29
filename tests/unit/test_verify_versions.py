@@ -22,7 +22,7 @@ def setup_test_files(
 ):
     pyproject = tmp_path / "pyproject.toml"
     pyproject.write_text(
-        f'[project]\nversion = "{pyproject_v}"\ndependencies = ["flet=={flet_v}", "flet-desktop=={flet_v}", "flet-charts=={flet_v}", "flet-code-editor=={flet_v}", "flet-datatable2=={flet_v}"]\n\n[project.optional-dependencies]\ndev = ["pyright>={pkg_pyright}", "flet-mcp=={flet_v}"]\n\n[tool.qtrading.sidecar]\nversion = "0.1.0"\nprotocol_version = "v1"\npostgresql_version = "16.14.0"\ncrate_version = "0.21.0"\n',
+        f'[project]\nversion = "{pyproject_v}"\ndependencies = ["flet=={flet_v}", "flet-desktop=={flet_v}", "flet-charts=={flet_v}", "flet-code-editor=={flet_v}"]\n\n[project.optional-dependencies]\ndev = ["pyright>={pkg_pyright}", "flet-mcp=={flet_v}"]\n\n[tool.qtrading.sidecar]\nversion = "0.1.0"\nprotocol_version = "v1"\npostgresql_version = "16.14.0"\ncrate_version = "0.21.0"\n',
         encoding="utf-8",
     )
 
@@ -348,7 +348,7 @@ def test_verify_versions_flet_mismatch(tmp_path):
     ) = setup_test_files(tmp_path)
     # Overwrite pyproject with mismatched flet versions
     pyproject.write_text(
-        '[project]\nversion = "0.6.9"\ndependencies = ["flet==0.86.0", "flet-desktop==0.86.0", "flet-charts==0.85.3", "flet-code-editor==0.86.0", "flet-datatable2==0.86.0"]\n\n[project.optional-dependencies]\ndev = ["pyright>=1.1.300", "flet-mcp==0.86.0"]\n',
+        '[project]\nversion = "0.6.9"\ndependencies = ["flet==0.86.0", "flet-desktop==0.86.0", "flet-charts==0.85.3", "flet-code-editor==0.86.0"]\n\n[project.optional-dependencies]\ndev = ["pyright>=1.1.300", "flet-mcp==0.86.0"]\n',
         encoding="utf-8",
     )
     patches = _patch_all_paths(
@@ -1099,13 +1099,12 @@ def _run_check_installed(tmp_path, capsys, installed: dict[str, str]) -> tuple[i
     return exit_code, captured.out, captured.err
 
 
-def _installed_table(datatable2: str = _FLET_PIN) -> dict[str, str]:
+def _installed_table(code_editor: str = _FLET_PIN) -> dict[str, str]:
     return {
         "flet": _FLET_PIN,
         "flet-desktop": _FLET_PIN,
         "flet-charts": _FLET_PIN,
-        "flet-code-editor": _FLET_PIN,
-        "flet-datatable2": datatable2,
+        "flet-code-editor": code_editor,
     }
 
 
@@ -1118,10 +1117,10 @@ def test_verify_versions_check_installed_passes_when_matching(tmp_path, capsys):
 
 
 def test_verify_versions_check_installed_reports_drift(tmp_path, capsys):
-    """单包落后（flet-datatable2 本机 0.80.0 < 锁定 0.86.0）→ 退出码 1 且逐项列出差异。"""
+    """单包落后（flet-code-editor 本机 0.80.0 < 锁定版本）→ 退出码 1 且逐项列出差异。"""
     exit_code, out, err = _run_check_installed(tmp_path, capsys, _installed_table("0.80.0"))
     assert exit_code == 1
-    assert f"flet-datatable2: pyproject.toml 锁定 {_FLET_PIN}，本机 0.80.0" in out
+    assert f"flet-code-editor: pyproject.toml 锁定 {_FLET_PIN}，本机 0.80.0" in out
     assert "python -m pip install -r requirements.txt" in out
     assert err == ""
 

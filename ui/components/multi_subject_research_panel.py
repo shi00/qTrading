@@ -176,20 +176,39 @@ def _build_comparison_table(comparison: SubjectComparison) -> ft.Control:
                 ]
             )
         )
-    return ft.DataTable(
-        columns=[
-            ft.DataColumn(
-                label=ft.Text(I18n.get("agent_multi_subject_column_subject"), size=AppStyles.FONT_SIZE_CAPTION)
+    # 1.2 起滚动引擎并入核心 ft.DataTable：scroll/吸顶需有界高度容器；空态用 empty=
+    # 保留列结构（不再由外层 Row 承担横向滚动，避免双层滚动叠加）。
+    return ft.Container(
+        height=320,
+        content=ft.DataTable(
+            columns=[
+                ft.DataColumn(
+                    label=ft.Text(I18n.get("agent_multi_subject_column_subject"), size=AppStyles.FONT_SIZE_CAPTION),
+                    size=ft.DataColumnSize.L,
+                ),
+                ft.DataColumn(
+                    label=ft.Text(I18n.get("agent_multi_subject_column_state"), size=AppStyles.FONT_SIZE_CAPTION),
+                    size=ft.DataColumnSize.S,
+                ),
+                ft.DataColumn(
+                    label=ft.Text(I18n.get("agent_multi_subject_column_result"), size=AppStyles.FONT_SIZE_CAPTION),
+                    size=ft.DataColumnSize.L,
+                ),
+            ],
+            rows=rows,
+            empty=ft.Container(
+                content=ft.Text(
+                    I18n.get("agent_multi_subject_no_rows"),
+                    size=AppStyles.FONT_SIZE_CAPTION,
+                    color=AppColors.TEXT_SECONDARY,
+                ),
+                alignment=ft.Alignment.CENTER,
             ),
-            ft.DataColumn(
-                label=ft.Text(I18n.get("agent_multi_subject_column_state"), size=AppStyles.FONT_SIZE_CAPTION)
-            ),
-            ft.DataColumn(
-                label=ft.Text(I18n.get("agent_multi_subject_column_result"), size=AppStyles.FONT_SIZE_CAPTION)
-            ),
-        ],
-        rows=rows,
-        column_spacing=AppStyles.SPACING_MD,
+            scroll=ft.ScrollMode.AUTO,
+            fixed_top_rows=1,
+            min_content_width=640,
+            column_spacing=AppStyles.SPACING_MD,
+        ),
     )
 
 
@@ -210,7 +229,7 @@ def _build_comparison(comparison: SubjectComparison) -> ft.Control:
             [
                 _section_title("agent_multi_subject_comparison"),
                 banner,
-                ft.Row([_build_comparison_table(comparison)], scroll=ft.ScrollMode.AUTO),
+                _build_comparison_table(comparison),
             ],
             spacing=AppStyles.SPACING_XS,
         ),

@@ -31,7 +31,7 @@ from ui.viewmodels.skills_settings_view_model import (
 
 pytestmark = pytest.mark.unit
 
-_CHILD_ATTRS = ("controls", "content", "action", "title", "subtitle", "cells", "rows")
+_CHILD_ATTRS = ("controls", "content", "action", "title", "subtitle", "cells", "rows", "empty")
 
 
 class _TaskPage(FakePage):
@@ -123,6 +123,16 @@ def test_unavailable_state_shows_reason(monkeypatch: pytest.MonkeyPatch) -> None
 def test_empty_and_not_loaded_states(monkeypatch: pytest.MonkeyPatch) -> None:
     empty, _, _ = _render(monkeypatch, _state(rows=()))
     assert tab.I18n.get("skills_list_empty") in _texts(empty)
+    # 空列表保留列结构：核心 DataTable + empty= 承载空态，且有界高度容器承载 scroll
+    table = [node for node in _walk(empty) if isinstance(node, ft.DataTable)][0]
+    assert table.rows == []
+    assert table.scroll == ft.ScrollMode.AUTO
+    assert table.fixed_top_rows == 1
+    assert table.min_content_width == 840
+    assert isinstance(table.empty, ft.Container)
+    assert isinstance(table.empty.content, ft.Text)
+    assert table.empty.content.value == tab.I18n.get("skills_list_empty")
+    assert any(isinstance(node, ft.Container) and node.height == 360 and node.content is table for node in _walk(empty))
     pending, _, _ = _render(monkeypatch, _state(loaded=False))
     assert tab.I18n.get("skills_not_loaded") in _texts(pending)
 

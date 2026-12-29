@@ -750,6 +750,8 @@ def build_param_control(
             text_size=AppStyles.FONT_SIZE_BODY,
             content_padding=ft.Padding.symmetric(horizontal=10, vertical=8),
             width=AppStyles.CONTROL_WIDTH_MD,
+            # Flet 1.2 #7206: 数值参数表单内 ↑/↓ 切换焦点，连续微调多个阈值不必离开键盘
+            move_focus_on_up_down_keys=True,
             # UX-09 MINOR-07: 越界/非法输入 inline 错误 (Message → 当前 locale), 并禁用运行按钮
             error=_render_status_message(param_error) or None,
             on_change=lambda e, n=p_name: on_update(n, _parse_num(e.control.value if e and e.control else "")),
@@ -1823,7 +1825,7 @@ def _build_screener_sections_card(
             )
             for index, meta in enumerate(_SECTION_META)
         ],
-        selected=[active_section],
+        selected={active_section},
         on_change=on_section_change,
     )
 
@@ -2122,7 +2124,7 @@ def _build_screener_control_card(
                             icon=ft.Icon(ft.Icons.HISTORY),
                         ),
                     ],
-                    selected=[state.mode],
+                    selected={state.mode},
                     on_change=safe_on_change(handlers["on_mode_change"]),
                 ),
             ]
@@ -2928,7 +2930,7 @@ def ScreenerView(
         await _execute_load_ai_attribution(vm, _get_page())
 
     def _on_mode_change(e: ft.ControlEvent) -> None:
-        selected = get_control_attr(e.control, ft.SegmentedButton, "selected") if e and e.control else []
+        selected = get_control_attr(e.control, ft.SegmentedButton, "selected") if e and e.control else set()
         if not selected:
             return
         new_mode = next(iter(selected))  # RUF015: 已判空，直接用 next(iter()) 取首元素
@@ -2948,7 +2950,7 @@ def ScreenerView(
         # MAJOR-06: 分组页签切换 —— 分组选择属业务状态 (决定组内分页切片), 故交 VM 命令,
         # View 不落地任何本地状态 (§3.2 MVVM)。Flet 分段控件可能回传空 selected
         # (取消选择), 此类事件直接忽略, 保持当前分组不变。
-        selected = get_control_attr(e.control, ft.SegmentedButton, "selected") if e and e.control else []
+        selected = get_control_attr(e.control, ft.SegmentedButton, "selected") if e and e.control else set()
         if not selected:
             return
         section = next(iter(selected))

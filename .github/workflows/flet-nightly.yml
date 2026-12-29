@@ -80,7 +80,7 @@ jobs:
           # Pre-install flet-web to prevent the Flet runtime from auto-installing it at app startup.
           # Same fix as embedded-tests job (ci_cd.yml): without this, Linux E2E fails because
           # Flet tries to pip install flet-web at runtime into system Python without a venv.
-          uv pip install --system flet-web==1.1.4
+          uv pip install --system flet-web==1.2.2
           # pytest-playwright 未进 requirements*.txt（E2E 插件由各 E2E job 显式装），此处锁定版本：
           # 未锁版本的 `pip install playwright pytest-playwright` 会让日检依赖漂移到未来版本，
           # 且绕过 uv 缓存重复安装 playwright 本体（playwright==1.64.1 已由 requirements-optional.txt 提供）。

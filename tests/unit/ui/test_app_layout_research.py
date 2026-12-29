@@ -729,6 +729,56 @@ class TestCollapseKeepsDraftAndExecution:
         assert len(components) == 2, "宽视口允许第二槽并排"
         assert {control.kwargs["width"] for control in components} == {440}
 
+    def test_resize_into_narrow_breakpoint_collapses_secondary_drawer(self, layout_env) -> None:
+        """F-09：视口跨入 <1600 断点时收起第二槽（use_page_size selector + effect）。"""
+
+        page = layout_env["page"]
+        page.width = 1700
+        _rerender(layout_env)
+        _invoke(_research_button(layout_env).on_click, MagicMock())
+        _rerender(layout_env)
+        _invoke(_workbench_button(layout_env).on_click, MagicMock())
+        _rerender(layout_env)
+
+        def _drawer_count() -> int:
+            return len([c for c in _body_row(layout_env).controls[3:] if type(c).__name__ == "Component"])
+
+        assert _drawer_count() == 2, "宽视口先允许双槽"
+
+        page.emit_resize(1200)
+        _rerender(layout_env)
+        layout_env["component"]._run_render_effects()
+        _rerender(layout_env)
+
+        assert _drawer_count() == 1, "跨入窄断点后第二槽应自动收起"
+
+    def test_intra_band_resize_does_not_request_rerender(self, layout_env, monkeypatch) -> None:
+        """F-09：宽区间内拖动窗口不得请求壳层重渲染（use_page_size selector 必须离散）。
+
+        ``ft.use_page_size`` 仅在 selector 返回值变化时调 ``component._schedule_update()``；
+        若 selector 直接回传像素宽度，1600–2560 区间内任意拖动都会重建整壳（7 页 Stack）。
+        跨断点收起一侧由 `test_resize_into_narrow_breakpoint_collapses_secondary_drawer` 覆盖。
+        """
+
+        component = layout_env["component"]
+        page = layout_env["page"]
+        page.width = 1700
+        _rerender(layout_env)
+
+        scheduled: list[Any] = []
+        original = type(component)._schedule_update
+
+        def _spy_schedule_update(self: Any) -> None:
+            scheduled.append(self)
+            original(self)
+
+        # 必须打在类上：``_schedule_update`` 是 Component 的数据描述符，实例属性赋值会被其遮蔽
+        monkeypatch.setattr(type(component), "_schedule_update", _spy_schedule_update)
+
+        for width in (1800, 2400, 1700, 2000):
+            page.emit_resize(width)
+        assert [item for item in scheduled if item is component] == [], "宽区间内拖动不得请求壳层重渲染"
+
     def test_wide_viewport_single_drawer_uses_wide_tier(self, layout_env) -> None:
         """F-09: 单抽屉 + 宽视口使用 600px 宽幅档位。"""
 
