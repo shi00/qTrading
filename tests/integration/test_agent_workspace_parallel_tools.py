@@ -27,7 +27,9 @@ from pydantic_ai.durable_exec.dbos import DBOSDurability
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.tools import RunContext
-from pydantic_ai.workspaces import WindowsWorkspaceBackend
+import sys
+
+from pydantic_ai.workspaces import LocalWorkspaceBackend, WindowsWorkspaceBackend
 from pydantic_ai_harness.skills import Skills
 
 from services.agent_service.runtime import (
@@ -45,6 +47,12 @@ from tests.integration.test_agent_runtime_migrator import (
 pytestmark = [pytest.mark.integration, pytest.mark.embedded_real]
 
 _APP_VERSION = "probe-mig02"
+
+
+def _skill_backend(root: Path) -> LocalWorkspaceBackend | WindowsWorkspaceBackend:
+    """按平台选官方后端：``WindowsWorkspaceBackend`` 仅 Windows 可用，POSIX 用 Local。"""
+
+    return WindowsWorkspaceBackend(root) if sys.platform == "win32" else LocalWorkspaceBackend(root)
 
 
 @dataclass
@@ -75,7 +83,7 @@ def _build_agent(skill_root: Path) -> Agent[_ProbeDeps, str]:
         deps_type=_ProbeDeps,
         capabilities=[
             DBOSDurability(name="probe_leaf_agent"),
-            Skills(".", include={"demo"}, workspace=WindowsWorkspaceBackend(skill_root)),
+            Skills(".", include={"demo"}, workspace=_skill_backend(skill_root)),
         ],
     )
 

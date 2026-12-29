@@ -7,42 +7,31 @@
    （``DBOSWorkflowCancelledError``「Aborting function」）。DBOS 版本升级改变该
    行为时本组用例立即变红，避免证据合约悄悄失效。
 2. **端到端**：真实 ``run_leaf_workflow`` + 真取消 → ``verify_leaf_outcome`` 必须
-   收敛为 ``ended/leaf_workflow_cancelled``（终止，非失败）（退出已核、票据可放空），而不是让父
-   DAG 票据永久停在 ``unknown``。
+   收敛为 ``ended/leaf_workflow_cancelled``（终止，非失败）（退出已核、票据可放空），
+   而不是让父 DAG 票据永久停在 ``unknown``。
+
+**进程隔离**：DBOS 的 ``destroy(destroy_registry=True)`` 会清空**进程级**装饰器注册表，
+而嵌入式集成测试在同一个进程里串行跑完全部 ``embedded_real`` 用例；本模块之前任何
+DBOS 模块 teardown 都会让 ``run_leaf_workflow`` 及其 step 的 import 期注册失效。故每个
+场景在**全新解释器**里执行（``tests.integration._leaf_cancel_probe``），顺序无关。
 
 依赖 ``real_embedded_pg`` fixture（临时目录隔离，符合隔离本地验证授权）。
 """
 
 from __future__ import annotations
 
-import asyncio
-import time
-import uuid
+import json
+import os
+import subprocess
+import sys
 from collections.abc import AsyncGenerator
+from pathlib import Path
 from typing import Any
 
 import pytest
 import pytest_asyncio
 import sqlalchemy as sa
-from dbos import DBOS, SetWorkflowID
-from sqlalchemy import text
 
-from core.agent_types import PlanNodeSpec
-from services.agent_service.runtime import (
-    AgentRuntimeHandle,
-    AgentRuntimeSettings,
-    assemble_agent_runtime,
-    launch_agent_runtime,
-)
-from services.agent_service.workflows import (
-    LEAF_STARTED_STEP_NAME,
-    LeafRuntimeRegistry,
-    NodeOutcome,
-    build_leaf_payload,
-    decode_node_outcome,
-    run_leaf_workflow,
-    verify_leaf_outcome,
-)
 from tests.integration.test_agent_runtime_migrator import (
     _create_runtime_database,
     _ensure_runtime_role,
@@ -51,34 +40,8 @@ from tests.integration.test_agent_runtime_migrator import (
 
 pytestmark = [pytest.mark.integration, pytest.mark.embedded_real]
 
-_APP_VERSION = "probe-live02"
-_PROBE_SLEEP_SECONDS = 30.0
-
-
-@DBOS.step(name="probe_preemptible_sleep", preemptible=True)
-async def probe_preemptible_sleep(tag: str) -> str:
-    """可抢占长 step（模拟叶内流式模型回合）。"""
-
-    await asyncio.sleep(_PROBE_SLEEP_SECONDS)
-    return f"slept-{tag}"
-
-
-@DBOS.step(name="probe_quick_marker")
-async def probe_quick_marker() -> str:
-    """已完成 step（证明「已落盘 step 一定出现在记录里」）。"""
-
-    return "quick"
-
-
-@DBOS.workflow()
-async def probe_cancel_first_step(tag: str) -> str:
-    return await probe_preemptible_sleep(tag)
-
-
-@DBOS.workflow()
-async def probe_cancel_second_step(tag: str) -> str:
-    quick = await probe_quick_marker()
-    return quick + await probe_preemptible_sleep(tag)
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_SUBPROCESS_TIMEOUT_SEC = 300.0
 
 
 @pytest_asyncio.fixture(scope="module", loop_scope="session")
@@ -94,53 +57,31 @@ async def cancel_db_url(real_embedded_pg) -> AsyncGenerator[str]:
         .render_as_string(hide_password=False)
     )
     yield sync_url
-    DBOS.destroy(destroy_registry=True)
 
 
-def _assemble(db_url: str) -> AgentRuntimeHandle:
-    return assemble_agent_runtime(
-        AgentRuntimeSettings(
-            system_database_url=db_url,
-            allow_shared_migration_credentials=True,  # 集成环境单 superuser 实例：显式共用
-            application_version=_APP_VERSION,
-            executor_id=f"probe-live02-{uuid.uuid4().hex[:8]}",
-        )
+def _run_probe(scenario: str, db_url: str) -> dict[str, Any]:
+    """在全新解释器跑一个取消场景，返回其 JSON 结论（子进程自带干净 DBOS 注册表）。"""
+
+    env = dict(os.environ)
+    env["QTRADING_LEAF_CANCEL_DB_URL"] = db_url
+    completed = subprocess.run(
+        [sys.executable, "-m", "tests.integration._leaf_cancel_probe", scenario],
+        cwd=str(_REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=_SUBPROCESS_TIMEOUT_SEC,
+        check=False,
     )
-
-
-async def _close_runtime(handle: AgentRuntimeHandle) -> None:
-    """关闭运行时并复位事件循环默认执行器（DBOS 接管过默认线程池）。"""
-
-    import concurrent.futures
-
-    handle.close()
-    asyncio.get_running_loop().set_default_executor(concurrent.futures.ThreadPoolExecutor(max_workers=8))
-
-
-async def _wait_status(workflow_id: str, expected: set[str], *, timeout: float = 60.0) -> str:
-    """轮询原生状态；``await asyncio.sleep`` 让出事件循环，DBOS 执行器才能推进。"""
-
-    deadline = time.monotonic() + timeout
-    last = ""
-    while time.monotonic() < deadline:
-        status = await DBOS.get_workflow_status_async(workflow_id)
-        last = "" if status is None else status.status
-        if last in expected:
-            return last
-        await asyncio.sleep(0.2)
-    raise AssertionError(f"workflow {workflow_id} 未在 {timeout}s 内进入 {sorted(expected)}；实际 {last!r}")
-
-
-async def _wait_step_recorded(workflow_id: str, *, timeout: float = 60.0) -> list[Any]:
-    """等到至少一条 step 落盘（叶已进入执行）。"""
-
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        steps = await DBOS.list_workflow_steps_async(workflow_id)
-        if steps:
-            return steps
-        await asyncio.sleep(0.2)
-    raise AssertionError(f"workflow {workflow_id} 未在 {timeout}s 内落盘任何 step")
+    if completed.returncode != 0:
+        raise AssertionError(
+            f"取消探针子进程失败 scenario={scenario} rc={completed.returncode}\n"
+            f"--- stdout ---\n{completed.stdout[-4000:]}\n--- stderr ---\n{completed.stderr[-4000:]}"
+        )
+    payload_lines = [line for line in completed.stdout.splitlines() if line.startswith("{")]
+    if not payload_lines:
+        raise AssertionError(f"取消探针未输出 JSON scenario={scenario}；stdout={completed.stdout[-2000:]}")
+    return json.loads(payload_lines[-1])
 
 
 class TestPreemptibleCancelProbe:
@@ -149,78 +90,35 @@ class TestPreemptibleCancelProbe:
     @pytest.mark.asyncio(loop_scope="session")
     async def test_first_step_cancel_leaves_no_step_record(self, cancel_db_url: str) -> None:
         await _reset_runtime_schemas(cancel_db_url)
-        handle = _assemble(cancel_db_url)
-        try:
-            launch_agent_runtime(handle)
-            workflow_id = f"probe-first-{uuid.uuid4().hex[:8]}"
-            with SetWorkflowID(workflow_id):
-                await DBOS.start_workflow_async(probe_cancel_first_step, workflow_id)
-            await asyncio.sleep(2.0)  # 让首步真正进入执行
-            await handle.client.cancel_workflow_async(workflow_id)
-            assert await _wait_status(workflow_id, {"CANCELLED"}) == "CANCELLED"
-            await asyncio.sleep(2.0)  # 等抢占收尾（watcher 轮询间隔 1s）
-            assert await DBOS.list_workflow_steps_async(workflow_id) == []
-        finally:
-            await _close_runtime(handle)
+
+        result = _run_probe("first", cancel_db_url)
+
+        assert result["status"] == "CANCELLED"
+        assert result["steps"] == []
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_second_step_cancel_keeps_only_completed_steps(self, cancel_db_url: str) -> None:
         await _reset_runtime_schemas(cancel_db_url)
-        handle = _assemble(cancel_db_url)
-        try:
-            launch_agent_runtime(handle)
-            workflow_id = f"probe-second-{uuid.uuid4().hex[:8]}"
-            with SetWorkflowID(workflow_id):
-                await DBOS.start_workflow_async(probe_cancel_second_step, workflow_id)
-            await _wait_step_recorded(workflow_id)
-            await handle.client.cancel_workflow_async(workflow_id)
-            assert await _wait_status(workflow_id, {"CANCELLED"}) == "CANCELLED"
-            await asyncio.sleep(2.0)
-            names = [step["function_name"] for step in await DBOS.list_workflow_steps_async(workflow_id)]
-            assert names == ["probe_quick_marker"]
-        finally:
-            await _close_runtime(handle)
+
+        result = _run_probe("second", cancel_db_url)
+
+        assert result["status"] == "CANCELLED"
+        assert result["steps"] == ["probe_quick_marker"]
 
 
 class TestCancelledLeafConverges:
-    """端到端：真实叶 workflow 被取消后收敛为已核失败，票据可放空。"""
+    """端到端：真实叶 workflow 被取消后收敛为已核终止，票据可放空。"""
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_cancelled_leaf_projects_verified_ended_outcome(self, cancel_db_url: str) -> None:
         await _reset_runtime_schemas(cancel_db_url)
-        node = PlanNodeSpec(node_id="n-cancel", target="取消目标", role_key="researcher")
-        payload = build_leaf_payload(
-            execution_id="exec-live02",
-            round_id="round-live02",
-            plan_digest="c" * 64,
-            node=node,
-        )
 
-        async def fake_leaf_runner(context: Any) -> NodeOutcome:
-            # 模拟叶内可抢占模型回合：取消会先抢占该 step，之后 workflow 体收到
-            # DBOSWorkflowCancelledError，永远走不到终态落盘。
-            await probe_preemptible_sleep(context.node.node_id)
-            return NodeOutcome(node_id=context.node.node_id, state="complete")
+        result = _run_probe("leaf", cancel_db_url)
 
-        LeafRuntimeRegistry.install(fake_leaf_runner)
-        handle = _assemble(cancel_db_url)
-        try:
-            launch_agent_runtime(handle)
-            workflow_id = f"leaf-cancel-{uuid.uuid4().hex[:8]}"
-            with SetWorkflowID(workflow_id):
-                await DBOS.start_workflow_async(run_leaf_workflow, payload)
-            steps = await _wait_step_recorded(workflow_id)
-            assert [step["function_name"] for step in steps] == [LEAF_STARTED_STEP_NAME]
-            await handle.client.cancel_workflow_async(workflow_id)
-            assert await _wait_status(workflow_id, {"CANCELLED"}) == "CANCELLED"
-
-            wire = await verify_leaf_outcome("n-cancel", workflow_id)
-
-            assert wire is not None
-            outcome = decode_node_outcome(wire, "$.node_outcome")
-            assert outcome.state == "ended"
-            assert outcome.error_code == "leaf_workflow_cancelled"
-            assert outcome.exit_verified is True
-        finally:
-            LeafRuntimeRegistry._reset_singleton()
-            await _close_runtime(handle)
+        assert result["status"] == "CANCELLED"
+        assert result["steps"] == [result["started_step_name"]]
+        outcome = result["outcome"]
+        assert outcome is not None, "取消后仍须落终态票据（不得永久 unknown）"
+        assert outcome["state"] == "ended"
+        assert outcome["error_code"] == "leaf_workflow_cancelled"
+        assert outcome["exit_verified"] is True
