@@ -196,6 +196,38 @@ function Wait-AppDatabaseReady([string]$PasswordFile, [int]$TimeoutSec = 120) {
     return $false
 }
 
+# STEP 9b 判据的前提是「新版本 app 已完成启动期 init_db 迁移」，而 sidecar ready 只代表 PG 进程健康：
+# v0.11.7 的库没有 alembic_version，新版本按 fresh 分支从 base 全量跑整套脚本需要时间。
+# run 52485659236（embedded-cpu）实证：sidecar ready 后 15s 立即查询即报
+# `relation "alembic_version" does not exist`——此时迁移仍在进行，属查询与迁移竞态；
+# 立即断言会把「迁移进行中」误判成「迁移从未发生」。故按有限时间轮询到「出现且等于包内 head」，
+# 超时仍判失败并带出末次记录值与末次错误（不吞掉真实升级缺陷）。
+function Wait-AlembicHeadReached([string]$PasswordFile, [string]$ExpectedHead, [int]$TimeoutSec = 180) {
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    $attempts = 0
+    $lastError = $null
+    $recorded = $null
+    while ((Get-Date) -lt $deadline) {
+        $attempts++
+        try {
+            $password = Read-PgPassword -PasswordFile $PasswordFile
+            $port = Get-PostgresPort -DataDir $PgDataDir
+            $recorded = Invoke-Psql -Password $password -Port $port -Sql "select version_num from alembic_version"
+            if ($recorded -eq $ExpectedHead) { return $true }
+            $lastError = "alembic_version recorded '$recorded' (expected '$ExpectedHead')"
+        } catch {
+            # alembic_version 尚未建出（迁移进行中）或连接竞争：保留末次错误用于超时取证，继续轮询
+            $lastError = $_.Exception.Message
+        }
+        Start-Sleep -Seconds 5
+    }
+    Write-Fail "alembic_version did not reach bundled head '$ExpectedHead' within ${TimeoutSec}s ($attempts attempts)"
+    Write-Fail "last recorded value: '$recorded'"
+    Write-Fail "last probe error: $lastError"
+    Write-EnvironmentSnapshot
+    return $false
+}
+
 # 读 sidecar 的 state.json（status / last_start_error / port / postgres_pid）做超时取证；
 # 文件缺失或解析失败同样如实报告，不得用空字符串让「无信息」冒充「无异常」。
 function Get-SidecarStateDigest {
@@ -523,8 +555,10 @@ try {
     $bundleHeads = @($knownRevisions.Keys | Where-Object { -not $childRevisions.ContainsKey($_) })
     Assert-True ($bundleHeads.Count -eq 1) "Bundled migration chain exposes a single head (found: $($bundleHeads -join ','))"
     $expectedHead = [string]$bundleHeads[0]
-    $recordedRevision = Invoke-Psql -Password $pgPasswordAfter -Port $portAfterUpgrade -Sql "select version_num from alembic_version"
-    Assert-True ($recordedRevision -eq $expectedHead) "alembic_version matches bundled head ($recordedRevision vs $expectedHead)"
+    # 不在此处直接查询：此刻 app 的 init_db 可能仍在跑（见 Wait-AlembicHeadReached 注释），
+    # 立即查询会把迁移进行中误判为从未迁移。轮询到 head 才通过，超时仍失败。
+    $headReached = Wait-AlembicHeadReached -PasswordFile $PgPasswordFile -ExpectedHead $expectedHead
+    Assert-True $headReached "alembic_version matches bundled head ($expectedHead)"
 
     Stop-QtradingGraceful
 
