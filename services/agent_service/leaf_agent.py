@@ -123,6 +123,7 @@ __all__ = [
     "LEAF_BINDING_REVISION_UNAVAILABLE",
     "LEAF_DEADLINE_EXHAUSTED",
     "LEAF_EMPTY_RESULT",
+    "LEAF_FAILURE_GUIDANCE_KEYS",
     "LEAF_INPUT_DIGEST_MISSING",
     "LEAF_MODEL_FAILED",
     "LEAF_MODEL_FEATURE_UNSUPPORTED",
@@ -131,6 +132,7 @@ __all__ = [
     "LEAF_MODEL_REF_UNAVAILABLE",
     "LEAF_MODEL_REQUEST_REJECTED",
     "LEAF_MODEL_TRUNCATED",
+    "LEAF_OUTPUT_RETRIES_EXCEEDED",
     "LEAF_POLICY_DENIED",
     "LEAF_PREDECESSOR_ARTIFACT_UNAVAILABLE",
     "LEAF_RESULT_KIND",
@@ -142,6 +144,7 @@ __all__ = [
     "LEAF_TIMEOUT_UNAVAILABLE",
     "LEAF_TOOL_BUDGET_EXCEEDED",
     "LEAF_TOOL_RESULT_NOT_SAVED",
+    "LEAF_TOOL_RETRIES_EXCEEDED",
     "LEAF_TOOL_SETUP_FAILED",
     "LEAF_WRAPPED_UP_BY_LIMIT",
     "DaoLeafAttributionReader",
@@ -160,6 +163,7 @@ __all__ = [
     "build_frozen_skill_provider",
     "build_leaf_agent_runner",
     "build_leaf_ask_user",
+    "leaf_failure_guidance_key",
     "run_leaf_agent",
 ]
 
@@ -218,6 +222,22 @@ LEAF_OUTPUT_RETRIES_EXCEEDED: Final[str] = "leaf_output_retries_exceeded"
 #: 预算将尽由 ``WrapUpAtLimits`` 收尾（成果可保存但**未完成**：partial + 缺口，
 #: 不伪造成 complete，R21）。
 LEAF_WRAPPED_UP_BY_LIMIT: Final[str] = "leaf_wrapped_up_by_limit"
+
+#: 失败错误码 → i18n 处置文案键（UI 据此按当前 locale 渲染可执行修复引导）。
+#: 仅收录「用户可自行处置」的两类重试耗尽错误码（2.84.0 拆分的价值即在此）；
+#: 其余错误码属运行期/提供方故障，不引导用户改参数，故不入表（缺省返回 ``None``）。
+LEAF_FAILURE_GUIDANCE_KEYS: Final[Mapping[str, str]] = {
+    LEAF_TOOL_RETRIES_EXCEEDED: "agent_failure_tool_retries_exceeded",
+    LEAF_OUTPUT_RETRIES_EXCEEDED: "agent_failure_output_retries_exceeded",
+}
+
+
+def leaf_failure_guidance_key(error_code: str | None) -> str | None:
+    """失败错误码 → i18n 处置文案键；无可执行引导时返回 ``None``（不伪造文案）。"""
+    if error_code is None:
+        return None
+    return LEAF_FAILURE_GUIDANCE_KEYS.get(error_code)
+
 
 #: 叶内澄清等待上限（秒）：与叶剩余期限取小，避免追问吃光整轮预算。
 LEAF_ASK_USER_MAX_TIMEOUT_SECONDS: Final[float] = 300.0

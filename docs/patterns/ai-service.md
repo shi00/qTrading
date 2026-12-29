@@ -76,6 +76,25 @@
   - **统一连接入口 `NewsSentimentScorer.score_for_connection(texts, resolved_connection, deadline, attempt_context)`**：**不读全局配置**，三路径与 `n_threads` / `max_length` 取自 `resolved_connection.adapter_options`（配置快照由 S3 ScenarioExecutor 保证），返回 `ScoringOutcome`（`success` / `partial` / `timeout` / `unavailable` / `worker_error` / `invalid_output`），失败不以 `None` 表示；`services/ai_service/gguf_sentiment_adapter.py::invoke` 将 `timeout` 转译为 `TimeoutError`、`unavailable` / `worker_error` 转译为 `RuntimeError`、`invalid_output` 转译为 `ModelOutputValidationError`，`success` / `partial` 转译为 `AdapterResponse`，再由 S3 ScenarioExecutor 按失败表收敛。
 - **来源边界**：模型文件来源与合规由用户承担（`tokenizer.json` 直连 HF 基座；Release 产物已过 CI 一致性 Gate，App 侧仅做魔数/结构轻量校验即使用，不构成对文件内容的信任）（已登记 [known-technical-debt.md](../debt/known-technical-debt.md)）。
 
+### 7. Agent 运行栈版本能力采用与拒绝清单（`pydantic-ai` 2.84 代际 / Harness 1.0）
+
+版本锁步以 [pyproject.toml](../../pyproject.toml) 为准；本节只记「采用 / 不采用」的判定，避免后续为同一能力重复评估。
+
+- **已采用（本仓有接线点，回归随装配单测）**：
+  - 压缩防抖：主回合与叶 `ClearToolResults(min_clear_fraction=0.25)`（[capability_wiring.py](../../services/agent_service/capability_wiring.py)）；
+  - 模型可见证据状态：`ResearchEvidenceStateCapability` 经 `get_state()` 增量同步（[research_verification.py](../../services/agent_service/research_verification.py)）；
+  - 第三方技能降权 + 产物扫描：`AuthorityWorkspace(authority='user')` + 装配前 `ArtifactScanner` fail-closed（[leaf_agent.py](../../services/agent_service/leaf_agent.py)）；
+  - 外部非结构化文本注入审计：`PromptInjectionDefender(tools=...)` audit 模式，命中落 `data_warnings` 不剔除结果（[guardrail_wiring.py](../../services/agent_service/guardrail_wiring.py)）；
+  - 重试耗尽错误码拆分：`leaf_tool_retries_exceeded` / `leaf_output_retries_exceeded` + `LEAF_FAILURE_GUIDANCE_KEYS` → i18n 处置文案（`agent_failure_*`）；
+  - 历史召回：`ConversationSearch(search_when=...)` 仅接受 Literal（自由文本抛 `ValueError`），分支继承前缀由 `agent_dao.search_history_messages` 覆盖。
+- **上游零成本修复的落点（本仓不写包装，只确认策略在挂载路径上）**：`DeduplicateFileReads`（非字符串键安全忽略）、`SummarizingCompaction`（增量保留用户需求与最新系统提示）、`InContextCompaction`（提前计入 token 限额，本仓以子类 `ManualInContextCompaction` 使用）三者均在叶压缩阶梯内，回归见 `tests/unit/services/test_agent_capability_wiring.py::TestBuildLeafRequestCapabilities::test_upstream_free_gains_sit_on_live_paths`；`ToolSearch` 命中不破坏缓存段、能力顺序保持由既有装配序断言覆盖；run 中途停止的跨 task 流关闭与 `ModelConnectionError` 请求头脱敏属上游内部行为，本仓无接线点，仅靠锁版本生效。
+- **明确不采用（守住极简与合规边界）**：
+  - `ConversationStoreHistorySource`：主回合 `PostgresConversationStore` 含未脱敏原始对话，切换会击穿「只检索脱敏公开列 `search_text`、排除 `cleaned_at`」的合规边界；
+  - `RestateChangedInstructions`：主/叶指令在受理期即冻结，无变更重述需求；
+  - `with_authority()` 系 MCP 门控工具：本项目 MCP 已由自研 `ToolRuntime` 全量治理，双轨会形成两套授权真相；
+  - `Peers` / `ClaudeAgentModel` / `Transcriber` / `Freehand` / `Agent37Sandbox`：与本地桌面只读投研边界（ADR-0008 / ADR-0016）无关，落地即扩大外发与执行面。
+- **新增采用的判据**：任何上游能力进入本仓前，须先过本文档 §3（输出契约）/§4（外发边界）/§5（注入分层）与 R9/R21/R24 复核，并在本节追加一行「接线点 + 回归方式」，不接受只升级版本不接线。
+
 ## 完成判定（canonical 入口）
 
 _最小验证命令：_ 按改动实际触及的层运行 CONTRIBUTING「变更类型 → 最小验证子集」对应最小子集；AI 服务逻辑改动后须 `redline-check` + 相关单测 + `python scripts/check_docs_consistency.py`。

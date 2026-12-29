@@ -411,6 +411,37 @@ class TestBuildLeafRequestCapabilities:
         assert "OverflowCompactionBridge" not in names
         assert names.index("FileUnderstanding") < names.index("ContextWindowGate")
 
+    def test_upstream_free_gains_sit_on_live_paths(self) -> None:
+        """上游免费增益回归：四项修复必须落在我们真实装配的压缩路径上。
+
+        这些增益是上游 2.82.0/2.84.0 的零成本修复，本仓不写包装类，但必须证明
+        对应策略确实在我们挂载的阶梯里（否则收益不生效）：
+        #2 ``DeduplicateFileReads`` 非字符串键安全忽略、#1/#4
+        ``SummarizingCompaction`` 增量保留用户需求与最新系统提示、#3
+        ``InContextCompaction`` 提前计入 token 限额（``ManualInContextCompaction`` 为其子类）。
+        """
+        from pydantic_ai.models.test import TestModel
+        from pydantic_ai_harness.compaction import (
+            DeduplicateFileReads,
+            FallbackCompaction,
+            InContextCompaction,
+            SummarizingCompaction,
+        )
+
+        from services.agent_service.capability_wiring import ManualInContextCompaction
+
+        capabilities = build_leaf_request_capabilities(
+            _Dao(), snapshot=_snapshot(), scenario_id="agent_research", model=TestModel()
+        )
+        tiered = cast(Any, next(c for c in capabilities if type(c).__name__ == "TieredCompaction"))
+        tiers = tuple(tiered.tiers)
+
+        assert any(isinstance(tier, DeduplicateFileReads) for tier in tiers)
+        fallback = next(tier for tier in tiers if isinstance(tier, FallbackCompaction))
+        assert any(isinstance(strategy, SummarizingCompaction) for strategy in fallback.fallback_chain)
+        manual = next(c for c in capabilities if isinstance(c, ManualInContextCompaction))
+        assert isinstance(manual, InContextCompaction)
+
     def test_custom_research_summary_config_reaches_compaction(self) -> None:
         from pydantic_ai.models.test import TestModel
 

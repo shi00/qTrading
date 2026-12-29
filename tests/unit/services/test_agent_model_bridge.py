@@ -440,6 +440,40 @@ class TestBuildChatTurnRequest:
         assert denied_part.text == "策略拒绝执行该工具调用"
 
     @pytest.mark.asyncio
+    async def test_mid_conversation_instruction_renderings_are_projected(self):
+        """上游两种中途指令渲染都必须被投影接受，不得判 ``unknown_part``。
+
+        - ``supports_inline_system_prompts=False``（OpenAI 兼容/LiteLLM 默认）：框架把中途
+          指令渲染成带 ``<system>`` 标记的 user 内容（2.84 代际 ``get_state()`` 的 ``StatePart``
+          经 ``prepare_messages`` 即走这条）；
+        - 支持内联的端点在原位保留 ``SystemPromptPart``，投影为 instructions。
+        """
+        tagged = build_chat_turn_request(
+            [
+                ModelRequest(parts=[UserPromptPart(content="hi")]),
+                ModelRequest(parts=[UserPromptPart(content="<system>证据清单：3 条</system>")]),
+            ],
+            _settings(),
+            _params(),
+            tool_schema_version="v1",
+            model_call_id="mc-tagged",
+        )
+        assert tagged.instructions == ()
+        assert tagged.messages[-1].role == "user"
+        last_part = tagged.messages[-1].content_parts[-1]
+        assert isinstance(last_part, TextContentPart)
+        assert last_part.text == "<system>证据清单：3 条</system>"
+
+        inline = build_chat_turn_request(
+            [ModelRequest(parts=[UserPromptPart(content="hi"), SystemPromptPart(content="证据清单：3 条")])],
+            _settings(),
+            _params(),
+            tool_schema_version="v1",
+            model_call_id="mc-inline",
+        )
+        assert inline.instructions == ("证据清单：3 条",)
+
+    @pytest.mark.asyncio
     async def test_cache_static_instructions_exclude_dynamic_parts(self):
         """ERR-05：缓存键输入只取静态系统提示，动态 instruction part 不参与。"""
         history = [

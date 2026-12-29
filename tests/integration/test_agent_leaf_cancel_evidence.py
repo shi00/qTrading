@@ -16,6 +16,13 @@ DBOS 模块 teardown 都会让 ``run_leaf_workflow`` 及其 step 的 import 期�
 场景在**全新解释器**里执行（``tests.integration._leaf_cancel_probe``），顺序无关。
 
 依赖 ``real_embedded_pg`` fixture（临时目录隔离，符合隔离本地验证授权）。
+
+**恢复侧「零重复扣费」不在此文件**：取消收敛后重启恢复的账本语义由既有真 PG 用例
+覆盖——``tests/integration/test_agent_dao_recovery.py`` 的
+``test_grant_then_resume_exact_set_and_replay_no_double``（同代次重放精确查回原授权、
+不新授予代次、用户终止轮不复活）与 ``tests/integration/test_agent_dao_execution_snapshot.py``
+（按证据身份查回的用量投影）。本文件只负责「取消后父 DAG 票据可释放」这一半事实，
+不重复实现账本用例。
 """
 
 from __future__ import annotations
