@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "metric": "complexity",
-  "baseline_commit": "4ba885475857d80094ced85b3fcbfa3368416e70",
-  "updated_at": "2026-12-28T01:40:51Z",
+  "baseline_commit": "a7151de5a459dc572eae33637618fceca442cc89",
+  "updated_at": "2026-12-29T05:54:15Z",
   "mode": "advisory",
   "threshold": 15,
   "files": {
@@ -72,6 +72,7 @@
       "C901|AgentDao.record_event": 22,
       "C901|AgentDao.save_delivery_phase": 16,
       "C901|AgentDao.search_history": 56,
+      "C901|AgentDao.search_history_messages": 17,
       "C901|AgentDao.transfer_draft": 21
     },
     "data/persistence/daos/base_dao.py": {
@@ -267,7 +268,7 @@
       "C901|OversoldStrategy._prefetch_strategy_specific": 20
     },
     "ui/app_layout.py": {
-      "C901|AgentDrawersHost": 187,
+      "C901|AgentDrawersHost": 185,
       "C901|AppLayout": 40
     },
     "ui/components/backtest/backtest_config_panel.py": {
@@ -353,7 +354,7 @@
       "C901|build_params_panel": 22
     },
     "ui/views/settings_tabs/ai_brain_tab.py": {
-      "C901|AIBrainTab": 53
+      "C901|AIBrainTab": 52
     },
     "ui/views/settings_tabs/automation_tab.py": {
       "C901|AutomationTab": 46,
@@ -366,16 +367,16 @@
       "C901|DatabaseTab": 20
     },
     "ui/views/settings_tabs/mcp_services_tab.py": {
-      "C901|MCPServicesTab": 61
+      "C901|MCPServicesTab": 60
     },
     "ui/views/settings_tabs/skills_tab.py": {
-      "C901|SkillsTab": 34
+      "C901|SkillsTab": 33
     },
     "ui/views/settings_tabs/system_tab.py": {
       "C901|SystemTab": 118
     },
     "ui/views/settings_tabs/tier_api_panel.py": {
-      "C901|TierApiPanel": 27
+      "C901|TierApiPanel": 17
     },
     "ui/views/task_center_view.py": {
       "C901|TaskCenterView": 20
@@ -448,6 +449,11 @@
     {
       "kind": "grow",
       "at": "2026-12-28T01:40:51Z",
+      "reason": "advisory 阶段记录实测超标函数"
+    },
+    {
+      "kind": "grow",
+      "at": "2026-12-29T05:54:15Z",
       "reason": "advisory 阶段记录实测超标函数"
     }
   ]

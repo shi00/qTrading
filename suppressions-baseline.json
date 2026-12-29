@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "metric": "suppressions",
-  "baseline_commit": "d5c289a6d461851b60dc8b073ec78b0c93a404be",
-  "updated_at": "2026-12-24T07:44:10Z",
+  "baseline_commit": "a7151de5a459dc572eae33637618fceca442cc89",
+  "updated_at": "2026-12-29T05:54:15Z",
   "entries": [
     {
       "fingerprint": "00d71a12e0735126",
@@ -401,7 +401,7 @@
       "path": "tests/unit/ui/views/settings_tabs/test_tier_api_panel.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[method-assign]: page.on_resize = None # type: ignore[method-assign]",
-      "count": 3
+      "count": 2
     },
     {
       "fingerprint": "26fcaa5c3239defe",
@@ -2691,6 +2691,10 @@
     {
       "kind": "shrink",
       "at": "2026-12-24T07:44:10Z"
+    },
+    {
+      "kind": "shrink",
+      "at": "2026-12-29T05:54:15Z"
     }
   ]
 }

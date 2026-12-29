@@ -1,9 +1,9 @@
 {
   "schema_version": 2,
-  "baseline_commit": "e2928f0f49708d9c18aeb0fde87599a88e79df04",
-  "source_tree_sha": "96be20c44849906cda76f04be30db5247e2b431133eb85c9693477a5a24f04bf",
-  "updated_at": "2026-12-25T07:07:27Z",
-  "updated_by_run": "https://github.com/shi00/qTrading/actions/runs/51743293288",
+  "baseline_commit": "a7151de5a459dc572eae33637618fceca442cc89",
+  "source_tree_sha": "af2aefe2641e60cf308d2c809f4860520e910b764f71d440b8d3f1bb86b6a214",
+  "updated_at": "2026-12-29T05:54:15Z",
+  "updated_by_run": "https://github.com/shi00/qTrading/actions/runs/52458314582",
   "noise_margin_bp": 20,
   "step_bp": 50,
   "floors": {},
@@ -82,7 +82,7 @@
     },
     "services/agent_service/workflows.py": {
       "bp": 8000,
-      "missing": 233
+      "missing": 232
     },
     "strategies/ai_context/__init__.py": {
       "bp": 9500,
