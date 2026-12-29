@@ -250,7 +250,9 @@ class TestRenderStructure:
     def test_table_level_properties(self, mock_i18n_state, mock_app_colors_state):
         result = _render(rows=[_make_row()], columns=_make_columns())
         assert result.fixed_top_rows == 1
-        assert result.min_content_width == MIN_TABLE_WIDTH  # 列宽和 520 < 800
+        # 列宽全部由 DataColumn(width=) 固定 → 内容宽度恒等于列宽和, min_content_width 无效,
+        # 不得再传 (只对 DataColumn.size 分宽的列起作用)
+        assert result.min_content_width is None
         assert result.data_row_min_height == ROW_HEIGHT
         assert result.data_row_max_height == ROW_HEIGHT
         assert result.heading_row_height == HEADER_HEIGHT

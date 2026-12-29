@@ -20,6 +20,8 @@ Flet 版本升级时，按以下清单逐项验证。每项验证结果建议记
 - [ ] `flet-mcp` 可用性验证（`venv/Scripts/python.exe -c "from flet_mcp import mcp; mcp.run()"` 能启动，见 [mcp-usage.md](./mcp-usage.md)）；flet-mcp 版本与 flet 主包版本对齐
 - [ ] 表格滚动契约（核心 `ft.DataTable`）：`scroll=ft.ScrollMode.AUTO` 必须处于有界高度容器（`expand=True`）；行高用双段 `data_row_min_height` / `data_row_max_height`；内容宽度用 `min_content_width` 而非 `min_width`；`build_rows_on_demand` 在 E2E 模式下关闭（见 [project-differences.md §4.12](./project-differences.md#412-原生-ftdatatable-表格适配层datatable2table)）
 - [ ] `ft.SegmentedButton.selected` 为 `set[str]`：构造传集合、事件兜底默认 `set()`（见 [project-differences.md §4.13](./project-differences.md#413-segmentedbutton-的-selected-为-setstr12-收窄)）
+- [ ] `ft.use_page_size(selector)`：selector 必须离散化（返回断点布尔/档位值，不得回传原始像素），多组件可并存订阅，禁止再手写 `page.on_resize` 链式挂载（见 [v1-api-constraints.md §4](./v1-api-constraints.md)）
+- [ ] `ft.KeyboardKey` 枚举键名：数字键统一用 `DIGIT_*` / `NUMPAD_*` 枚举值，禁手拼 `"Digit1"` / `"Numpad 1"` 字面量；小键盘键经归一化映射到同一数字键，无需单列条目（见 [accessibility-baseline.md §2.4](./accessibility-baseline.md)）
 - [ ] 独立 Flet 子包清单与 `pyproject.toml` 一致：升级可能弃用并移除独立子包（`flet-datatable2` 自 1.2 起弃用移除），须同步 `AStockScreener.spec` 的 `hiddenimports` / `collect_data_files` 与 `scripts/verify_versions.py` 的锁步包清单
 
 ### 1.1 版本一致性：`flet-web` 硬编码 pin 同步（必查）

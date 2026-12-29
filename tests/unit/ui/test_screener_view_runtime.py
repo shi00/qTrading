@@ -3942,7 +3942,7 @@ class TestScreenerViewSectionRendering:
         assert callable(handler)
         event = MagicMock()
         event.control = self._section_switcher(env)
-        event.control.selected = ["excluded"]
+        event.control.selected = {"excluded"}
         _invoke(handler, event)
 
         assert "select_ai_section:excluded" in fake_vm.method_calls
@@ -3962,7 +3962,7 @@ class TestScreenerViewSectionRendering:
         assert callable(handler)
         event = MagicMock()
         event.control = self._section_switcher(env)
-        event.control.selected = []
+        event.control.selected = set()
         _invoke(handler, event)
 
         assert fake_vm.method_calls == []

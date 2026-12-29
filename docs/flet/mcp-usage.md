@@ -110,6 +110,15 @@ flet-mcp 是 Flet 0.86+ 官方提供的独立 PyPI 包（非 `flet` CLI 子命�
 调用 find_icon(query="delete") → 返回 Icons.DELETE / Icons.DELETE_OUTLINE / Icons.REMOVE 等
 ```
 
+**场景 4**：确认 1.2 的响应式/滚动表格 API 是否可用（`use_page_size` 的 selector 契约、`DataTable` 滚动属性集）。
+
+```
+调用 内部 API：ApiStore().module_exports('flet') 是否含 use_page_size
+调用 内部 API：ApiStore().init_params('flet','DataTable') 是否含 scroll / min_content_width / fixed_top_rows / empty
+```
+
+两者均为 True 时，才可按下述契约写代码：`ft.use_page_size(lambda size: size.width < 600)` 的 selector **必须返回离散值**（布尔/档位），且滚动 `ft.DataTable` 必须处于有界高度容器（见 [upgrade-checklist.md §1](./upgrade-checklist.md)）。
+
 ### 3.4 与项目契约的优先级
 
 flet-mcp 返回的是 **api.json 中版本特定的 Flet 官方 API 信息**（构建时快照，非运行时反射，仅覆盖 Flet 官方包符号；[`ui/hooks.py`](../../ui/hooks.py) 的 `use_viewmodel` 等项目自建 hook 不在 `api.json` 收录范围内，其核验来源分流见 [§2](#2-何时使用-flet-mcp触发条件)），项目契约（`v1-api-constraints.md` / `project-differences.md`）可能在此基础上进一步约束用法（如 `ft.use_effect` 统一用显式 `cleanup=` 参数而非 setup 返回值）。**项目契约优先**，flet-mcp 用于验证 Flet 原生 API 存在性与签名，不用于覆盖项目契约。
@@ -145,8 +154,8 @@ flet-mcp 返回的是 **api.json 中版本特定的 Flet 官方 API 信息**（�
 **调用方式**（示例，实测于当前锁定版本）：
 
 ```python
-python -c "from flet_mcp.api_store import ApiStore; s=ApiStore(); print('DataTable' in (s.module_exports('flet') or set())); print('build_rows_on_demand' in (s.init_params('flet','DataTable') or set())); print('build_rows_on_demand' in (s.settable_attrs('flet','DataTable') or set()))"
-# 输出: True / True / True
+python -c "from flet_mcp.api_store import ApiStore; s=ApiStore(); p=s.init_params('flet','DataTable') or set(); print('DataTable' in (s.module_exports('flet') or set())); print(sorted({'scroll','min_content_width','fixed_top_rows','build_rows_on_demand','empty'} - p) or 'all-present'); print('build_rows_on_demand' in (s.settable_attrs('flet','DataTable') or set()))"
+# 输出: True / all-present / True
 ```
 
 **与 §3.2 的分工**：`get_api` 回答「这个符号长什么样」（事件、方法、docstring）；四个内省方法回答「这个模块/类/枚举有没有这个名/参数/属性」。二者结论冲突时以 `get_api` 的完整条目为准，并按 §4 回写 `api-verification-template.md`。

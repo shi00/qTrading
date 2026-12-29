@@ -160,8 +160,9 @@ SHORTCUT_TAB_PREFIX = "tab:"  # "tab:<n>": 切换到导航栏第 n 项 (1-based)
 SHORTCUT_FOCUS_NAV = "focus_nav"  # 聚焦导航栏切换按钮
 
 # 快捷键按键 → 导航栏 0-based 索引。键统一取官方 ``ft.KeyboardKey`` 枚举值
-# （``DIGIT_1``..``DIGIT_7`` / ``NUMPAD_1``..``NUMPAD_7``），不手拼 "Digit"/"Numpad" 前缀；
-# 枚举为 str 派生，可直接用事件原始键名（如 "1" / "Numpad 1"）命中。
+# （``DIGIT_1``..``DIGIT_7``），不手拼 "Digit"/"Numpad" 前缀。
+# 小键盘键由 ``_normalize_shortcut_key`` 归一化为同一数字键名（``"Numpad 1"`` → ``"1"``），
+# 因此无需单列 ``NUMPAD_*`` 条目——列了也永远不会被归一化结果命中（死条目）。
 _TAB_SHORTCUT_KEYS: dict[str, int] = {
     ft.KeyboardKey.DIGIT_1: 0,
     ft.KeyboardKey.DIGIT_2: 1,
@@ -170,13 +171,6 @@ _TAB_SHORTCUT_KEYS: dict[str, int] = {
     ft.KeyboardKey.DIGIT_5: 4,
     ft.KeyboardKey.DIGIT_6: 5,
     ft.KeyboardKey.DIGIT_7: 6,
-    ft.KeyboardKey.NUMPAD_1: 0,
-    ft.KeyboardKey.NUMPAD_2: 1,
-    ft.KeyboardKey.NUMPAD_3: 2,
-    ft.KeyboardKey.NUMPAD_4: 3,
-    ft.KeyboardKey.NUMPAD_5: 4,
-    ft.KeyboardKey.NUMPAD_6: 5,
-    ft.KeyboardKey.NUMPAD_7: 6,
 }
 
 
@@ -958,7 +952,13 @@ def AgentDrawersHost(
     business_state, business_vm = use_viewmodel(vm=business_shared_vm)
 
     def _effective_viewport_width() -> float:
-        """当前视口宽度：优先实时 page.width，回退到 use_page_size 的断点结论。"""
+        """当前视口宽度：优先实时 page.width，回退到 use_page_size 的断点结论。
+
+        与 OPT-2 蓝图的有意偏离：蓝图建议断点判断直接返回 use_page_size 布尔；此处保留
+        实时像素读取，供抽屉宽度档位（440/600）等**本次渲染的尺寸计算**使用——它只读不写、
+        不构成重渲染触发源（重渲染仅由 ``dual_drawer_allowed`` 的离散值变化触发），
+        见 docs/flet/v1-api-constraints.md §4「读取像素值做布局分档」条款。
+        """
 
         page = _get_page()
         live = getattr(page, "width", None) if page is not None else None

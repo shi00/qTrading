@@ -61,7 +61,7 @@
   - 项目单元测试（1.2.2 实跑，`-p no:randomly`）：表格迁移组 `test_datatable2_table` / `test_backtest_result_panel` / `test_data_view_contract` / `test_verify_versions` / `test_ci_flet_pin_consistency` **373 passed**；E2E 资产组 `test_e2e_asset_manifest` / `test_anchor_page_identifier_locator` / `test_anchor` / `test_flet_type_helpers` + 前两组 **404 passed**；`test_e2e_asset_manifest` 复跑 **11 passed**
   - 静态门禁：`ruff check ui tests scripts` All checks passed；`pyright --pythonpath <worktree>/.venv/Scripts/python.exe` **0 errors / 16 warnings**（均为既有告警）
   - E2E 资源取证：engineRevision `89c39edf…` → `9cd60c2018612c4602571f959abc20236181c996`，`tests/e2e/mock_assets/canvaskit/` 全量重同步（18 文件）；`manifest.json` 重建为 `flet_web_version=1.2.2` + 新 revision + 18 条 `sha256`/`size`；`rive/` 子树与拦截分支移除，`MANAGED_TREES=("canvaskit",)`；字体由 `sync_e2e_fonts.py` 同步（新增 1 片 CJK 分片 / 跳过 103 / 失败 0 / 总计 117）
-  - **本地未运行（不得视为已通过）**: E2E 冒烟（Playwright + 浏览器）、PyInstaller 打包实测、Windows 中文拼音 IME 真机冒烟、暗/亮双主题视觉基线、远端 CI 门禁
+  - **本地未运行（不得视为已通过）**: E2E 冒烟（Playwright + 浏览器）、PyInstaller 打包实测、Windows 中文拼音 IME 真机冒烟、暗/亮双主题视觉基线、远端 CI 门禁、「`rows=[]` + `scroll` + `fixed_top_rows=1` + `empty=`」组合的真实引擎空态渲染（5 处固定高度表格的默认形态，仅单测覆盖；已由 CI `e2e-tests-windows` 的设置类分片间接跑通非空态路径）
 - **项目结论**: 继续使用
   - 理由: 表格迁移为行为等价迁移（公开参数契约不变，行 anchor / hover / 列宽拖拽 / sticky header 契约逐项保留并有单测守护）；分段按钮按集合语义改造后类型收窄通过；既有 V1 声明式面签名无漂移；资源层按新 engineRevision 重同步且 manifest 重建完成。
 - **需更新文件**:

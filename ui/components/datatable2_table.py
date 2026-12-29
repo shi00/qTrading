@@ -770,9 +770,9 @@ def _DataTable2Table(
         # 视口按需构建 (行数≥100 且等高且 fixed_top_rows>=1); E2E 下显式关闭,
         # 保证语义树中所有行控件确定存在、选择器可稳定定位。
         build_rows_on_demand=not is_e2e_mode(),
-        # 内容最小宽度用 min_content_width (约束表格内部滚动内容);
-        # 切勿用 LayoutControl.min_width, 那约束的是表格外框而非内容
-        min_content_width=total_w,
+        # 不传 min_content_width：全部列已用 DataColumn(width=) 固定宽度，内容宽度恒等于
+        # 各列宽之和（= total_w），该参数只对 DataColumn.size 分宽的列起作用，此处属无效约束。
+        # 另注意切勿改用 LayoutControl.min_width，那约束的是表格外框而非内容
         # 列宽语义对齐旧表: 列宽已含单元格 padding, 关闭主题默认的列间距/水平外边距,
         # 否则每列实际可用宽度比旧表少约 20px (持久化列宽会显得变窄、更早省略)
         column_spacing=0,
