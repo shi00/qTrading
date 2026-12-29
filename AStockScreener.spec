@@ -117,6 +117,10 @@ hiddenimports = [
     "pydantic_ai_harness.guardrails",
     "pydantic_ai_harness.artifact_scanning",
     "pydantic_ai_harness.refine_output",
+    # 外部工具结果注入审计（OPT-03b）：函数级延迟导入，静态分析无法发现；
+    # stackone-defender 随 harness[prompt-injection-defender] extra 安装（tier1 规则检测）。
+    "pydantic_ai_harness.prompt_injection_defender",
+    "stackone_defender",
     # PR-4 跨会话记忆/历史召回（C3）：记忆存储、召回语料源与步骤持久化消息类型。
     "pydantic_ai_harness.memory",
     "pydantic_ai_harness.memory._postgres",

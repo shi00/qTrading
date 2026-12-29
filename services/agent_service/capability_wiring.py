@@ -118,6 +118,9 @@ LEAF_SUMMARY_DURABILITY_NAME: Final[str] = "leaf_compaction_summary"
 LEAF_TOOL_OUTPUT_SPILL_CHARS: Final[int] = 8192
 #: 溢出后回给模型的预览字符数（头 + 尾）。
 LEAF_TOOL_OUTPUT_PREVIEW_CHARS: Final[int] = 8000
+#: 清空旧工具结果的最小回收比例（OPT-01）：低于「历史估算 token 的 25%」不清，
+#: 避免为极小收益打断 prompt cache；越过窗口 90% 后由策略自身忽略该比例。
+_MIN_CLEAR_FRACTION: Final[float] = 0.25
 
 
 def _resolve_frozen_connection(
@@ -254,6 +257,7 @@ def build_main_turn_capabilities(
     scenario_id: str,
     model: Any,
     connection_id: str | None = None,
+    supports_tools: bool = True,
 ) -> tuple[AbstractCapability[Any], ...]:
     """主回合（讨论/计划）能力栈：与叶同源的容错、护栏与守窗装配。
 
@@ -290,10 +294,17 @@ def build_main_turn_capabilities(
         strictest = min((window, *candidate_windows))
         target_tokens = max(strictest - OUTPUT_RESERVE_TOKENS, 1)
         # 单回合内存日志：随本回合能力栈新建、随回合回收，不跨回合持久化（ADR-0019）。
-        work_log = WorkLog(InMemoryWorkLogStore())
-        capabilities.append(work_log)
+        # BRK-02：``WorkLog`` 注册 search/read_work_log 两个函数工具，无工具模型不挂。
+        work_log = WorkLog(InMemoryWorkLogStore()) if supports_tools else None
+        if work_log is not None:
+            capabilities.append(work_log)
         capabilities.extend(
-            build_compaction_capabilities(mode="main_turn", target_tokens=target_tokens, work_log=work_log)
+            build_compaction_capabilities(
+                mode="main_turn",
+                target_tokens=target_tokens,
+                work_log=work_log,
+                supports_tools=supports_tools,
+            )
         )
         capabilities.append(
             ContextWindowGate(
@@ -728,6 +739,7 @@ def build_compaction_capabilities(
     mode: CompactionMode,
     target_tokens: int,
     work_log: WorkLog | None = None,
+    supports_tools: bool = True,
     summary_keep_messages: int = 6,
     summary_kwargs: Mapping[str, Any] | None = None,
 ) -> tuple[AbstractCapability[Any], ...]:
@@ -736,11 +748,12 @@ def build_compaction_capabilities(
     列表相对顺序不影响执行（各能力经 ``get_ordering()`` 声明先后）；主/叶差异仅由
     ``mode`` 表达，避免两处内联装配漂移。
 
-    - ``main_turn``（ADR-0019）：``CompactionThreshold``（阈值硬绑定零模型重置，
+    - ``main_turn``（ADR-0019）：``CompactionThreshold``（阈值硬绑定三级阶梯，
       2.81.0 起策略不再自行判定触发）+ ``ManualInContextCompaction``（仅手动压缩，
-      会话自身模型 + 热缓存前缀，ERR-02）+ ``ResetCompaction(work_log,
-      keep_messages=2)``——自动压缩零模型重置，不挂摘要模型层，也不挂任何
-      摘要溢出桥；
+      会话自身模型 + 热缓存前缀，ERR-02）+ ``TieredCompaction([ClearToolResults,
+      SlidingWindowCompaction, ResetCompaction(work_log, keep_messages=2)])``——自动
+      压缩先清工具结果、再滑窗、最后才换段，``ResetCompaction`` 只作最后一级 tier，
+      不挂摘要模型层；
     - ``leaf``（C-3.1）：``CompactionThreshold``（阈值绑定分层链，decline 时允许其它
       能力兜底）+ ``TieredCompaction([DeduplicateFileReads,
       ClearToolResults, FallbackCompaction([SummarizingCompaction,
@@ -756,19 +769,40 @@ def build_compaction_capabilities(
     if isinstance(target_tokens, bool) or not isinstance(target_tokens, int) or target_tokens < 1:
         raise ValueError("target_tokens must be an int >= 1")
 
+    if not supports_tools:
+        # 纯对话降级（BRK-02）：模型不支持函数工具时零函数工具装配。``WorkLog``
+        # （search/read_work_log）与 ``ResetCompaction`` 的公告无从消费，故一并退出，
+        # 只保留零工具零模型的滑窗 + 手动压缩（会话自身模型）。
+        sliding = SlidingWindowCompaction(receipts=True)
+        return (
+            CompactionThreshold(tokens=target_tokens, capability=sliding, fallback=False),
+            ManualInContextCompaction(),
+            sliding,
+        )
+
     if mode == "main_turn":
         if not isinstance(work_log, WorkLog):
             raise ValueError("main_turn compaction requires a WorkLog")
-        # ADR-0019：自动压缩零模型重置。2.81.0 起策略不再自行判定触发条件，
-        # 阈值由核心 ``CompactionThreshold`` 显式请求并硬绑定到重置策略；manual
-        # 走 ``ManualInContextCompaction``（unscoped 时按 ordering 先被询问）。
-        # 直接挂 ``ResetCompaction`` 而非 ``TieredCompaction``：重置不看当前 token
-        # 数，threshold 语义即「主回合换段并公告工作日志」，与 ADR-0019 一致。
-        reset = ResetCompaction(work_log, keep_messages=2)
+        # ADR-0019 §3：自动压缩走「cheap → expensive」三级零模型阶梯，``ResetCompaction``
+        # 只作最后一级 tier（不单独注册，避免与其触发器语义重复）。2.81.0 起策略不再
+        # 自行判定触发条件，阈值由核心 ``CompactionThreshold`` 显式请求并绑定整条阶梯；
+        # manual 仍由 ``ManualInContextCompaction`` 先于阶梯被询问（会话自身模型 + 热缓存前缀）。
+        main_tiered = TieredCompaction(
+            [
+                # OPT-01：``min_clear_fraction`` 让「清空少量旧工具结果」不再每次越阈就
+                # 打断 prompt cache（历史停在阈值附近时每几轮就会跨阈，只清刚掉出
+                # keep_pairs 的几条，收益极小却从最老一条起缓存全失效）。回收不足 25%
+                # 即拒绝，交给后两级更贵的回收手段；越过窗口 90% 后该比例自动失效。
+                ClearToolResults(min_clear_fraction=_MIN_CLEAR_FRACTION),
+                SlidingWindowCompaction(receipts=True),
+                ResetCompaction(work_log, keep_messages=2),
+            ],
+            target_tokens=target_tokens,
+        )
         return (
-            CompactionThreshold(tokens=target_tokens, capability=reset, fallback=False),
+            CompactionThreshold(tokens=target_tokens, capability=main_tiered, fallback=False),
             ManualInContextCompaction(),
-            reset,
+            main_tiered,
         )
 
     if mode == "leaf":
@@ -792,7 +826,8 @@ def build_compaction_capabilities(
         leaf_tiered = TieredCompaction(
             [
                 DeduplicateFileReads(file_key=_file_read_key),
-                ClearToolResults(),
+                # OPT-01：同主回合，回收不足 25% 不清（守住叶侧长会话的 prompt cache）。
+                ClearToolResults(min_clear_fraction=_MIN_CLEAR_FRACTION),
                 chain(),
             ],
             target_tokens=target_tokens,
@@ -828,6 +863,7 @@ def build_leaf_request_capabilities(
     summary_instructions: str = RESEARCH_SUMMARY_INSTRUCTIONS_DEFAULT,
     thinking_policy: Mapping[str, Any] | None = None,
     tool_budget_total: int | None = None,
+    supports_tools: bool = True,
 ) -> tuple[AbstractCapability[Any], ...]:
     """叶请求能力按 pyproject.toml 锁定版本的真实钩子序装配（S3；不造包装类）。
 
@@ -866,11 +902,18 @@ def build_leaf_request_capabilities(
     capabilities: list[AbstractCapability[Any]] = [
         guard,
         PrepareTools(_mode_tool_filter(mode, allowed_tool_names)),
-        PruneToolResults(),
-        _build_tool_output_limits(),
-        ConvertFiles(),
-        *build_agent_resilience_capabilities(tool_budget_total=tool_budget_total, wrap_up_before_timeout=False),
     ]
+    if supports_tools:
+        # BRK-02：这三项各自注册函数工具（prune_tool_result / read_tool_result /
+        # compact_context），``supports_tools=False`` 时挂载即出站前崩溃；``CompactOnRequest``
+        # 在压缩栈内由同一开关跳过。
+        capabilities.extend([PruneToolResults(), _build_tool_output_limits()])
+    capabilities.extend(
+        [
+            ConvertFiles(),
+            *build_agent_resilience_capabilities(tool_budget_total=tool_budget_total, wrap_up_before_timeout=False),
+        ]
+    )
     _append_thinking_capabilities(capabilities, thinking_policy)
     window, candidate_windows = resolve_leaf_context_windows(
         snapshot, scenario_id=scenario_id, connection_id=connection_id
@@ -915,6 +958,10 @@ def build_leaf_request_capabilities(
         # ADR-0022：摘要 Agent 独立运行，外层叶能力不会到达；在此注入 ``DBOSDurability``
         # 使摘要模型请求成为同一 workflow 的 DBOS step——崩溃重放读取已记录摘要结果，
         # 不重复调用摘要模型（步骤名独立，避免与叶外层模型 step 冲突）。
+        # LIVE-05b（1.0.0 复核）：内层不是冗余——上游字段文档明确「The summary runs on
+        # its own `Agent`, so capabilities on the outer agent do not run on it」，
+        # 且 ``pydantic_ai.durable_exec.dbos`` 无 ContextVar 透传机制，故移除会让摘要
+        # 模型请求退回非 durable（重放重复调用）。
         "summarization_capabilities": (
             # OPT-02：摘要请求可抢占（崩溃重放直接重做，回报是纯函数式重算）。
             DBOSDurability(name=LEAF_SUMMARY_DURABILITY_NAME, model_step_config=StepConfig(preemptible=True)),
@@ -927,6 +974,7 @@ def build_leaf_request_capabilities(
             target_tokens=target_tokens,
             summary_keep_messages=summary_keep_messages,
             summary_kwargs=summary_kwargs,
+            supports_tools=supports_tools,
         )
     )
     # gate 排在压缩栈之后：ContextWindowGate 走 prepare_model_request（wrapped_by

@@ -35,7 +35,14 @@ from pydantic_ai_harness.deny_unanswered import DenyUnanswered
 from pydantic_ai_harness.planning import Planning, PlanStore
 from pydantic_ai_harness.wrap_up_at_limits import wrapped_up_by
 
-from core.agent_types import AgentErrorCode, AgentServiceError, LeafQuestionSpec, Mode, stable_id
+from core.agent_types import (
+    AgentErrorCode,
+    AgentServiceError,
+    LeafQuestionSpec,
+    Mode,
+    redacted_user_id,
+    stable_id,
+)
 from services.agent_service.builtin_read_tools import BuiltinReadScope
 from services.agent_service.capability_wiring import (
     build_main_turn_capabilities,
@@ -308,6 +315,9 @@ async def _invoke_agent(
         # 否则沿用历史文本（两者互斥，ADR-0020 S2）。
         # A-5a：受控只读工具按本次执行身份取资料/标的，模型不可指定归属。
         "deps": BuiltinReadScope(user_scope=request.identity.user_scope, execution_id=request.identity.execution_id),
+        # OPT-06：原生 ``user_id`` 只收不可逆脱敏标识（R9：不把明文用户域交给
+        # 模型请求归属/审计视图）。
+        "user_id": redacted_user_id(request.identity.user_scope),
     }
     if request.conversation is not None:
         run_kwargs["conversation"] = request.conversation
@@ -491,19 +501,21 @@ async def run_governed_turn(
     )
     # ERR-11a：能力栈依赖已绑定模型（FileUnderstanding 需按模型 Profile 展开附件），
     # 必须先建模型再建能力栈，不能拿不到模型就静默跳过。
-    base_capabilities = build_main_turn_capabilities(
-        route.snapshot,
-        scenario_id=AGENT_RESEARCH_SCENARIO_ID,
-        model=model,
-        connection_id=effective_connection_id,
-    )
-    conversation_out: list[Conversation] = []
-    # BRK-02：冻结连接证据的函数工具能力（False 才降级/拒绝；未声明按支持处理）。
+    # BRK-02：冻结连接证据的函数工具能力（False 才降级/拒绝；未声明按支持处理）
+    # 必须先解析：能力栈据此裁剪隐藏函数工具（WorkLog / ResetCompaction）。
     tool_support = resolve_leaf_tool_support(
         route.snapshot,
         scenario_id=AGENT_RESEARCH_SCENARIO_ID,
         connection_id=effective_connection_id,
     )
+    base_capabilities = build_main_turn_capabilities(
+        route.snapshot,
+        scenario_id=AGENT_RESEARCH_SCENARIO_ID,
+        model=model,
+        connection_id=effective_connection_id,
+        supports_tools=tool_support is not False,
+    )
+    conversation_out: list[Conversation] = []
     try:
         invoke_kwargs: dict[str, Any] = {
             "request": request,

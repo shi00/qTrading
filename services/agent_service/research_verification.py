@@ -24,6 +24,8 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Final, cast
 
+from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.messages import ModelMessage, ModelRequest, ToolReturnPart
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.guardrails import GuardrailResult, OutputGuardrail
 
@@ -32,6 +34,7 @@ from services.agent_service.leaf_output import LeafResearchReport
 
 __all__ = [
     "EvidenceCollector",
+    "ResearchEvidenceStateCapability",
     "ResearchVerification",
     "VerificationFields",
     "compute_verification_fields",
@@ -75,6 +78,83 @@ class EvidenceCollector:
     @property
     def ids(self) -> frozenset[str]:
         return frozenset(self.items)
+
+
+#: 持久历史里「可引用工具证据」的 ``state`` 取值：内置只读工具为 ``ok``，
+#: MCP 完成结果为 ``completed``，MCP 证据封装（``{"evidence_id": ...}``）不带 ``state``。
+_CITABLE_TOOL_STATES: Final[frozenset[str | None]] = frozenset({"ok", "completed", None})
+
+
+def _evidence_ids_from_messages(messages: Sequence[ModelMessage]) -> set[str]:
+    """从持久历史 ``ToolReturnPart`` 确定性提取可引用证据 ID（DBOS 重放零分叉）。
+
+    只解析携带 ``evidence_id`` 的工具返回文本，且只接受
+    :data:`_CITABLE_TOOL_STATES` 中的状态；``error``/``failed`` 等失败结果即便带
+    ``evidence_id`` 也不进入白名单。结果与历史顺序无关（调用方排序），不使用时钟、
+    随机数或 IO，满足 ``get_state()`` 的确定性要求。
+    """
+
+    ids: set[str] = set()
+    for message in messages:
+        if not isinstance(message, ModelRequest):
+            continue
+        for part in message.parts:
+            if not isinstance(part, ToolReturnPart) or not isinstance(part.content, str):
+                continue
+            if '"evidence_id"' not in part.content:
+                continue
+            try:
+                decoded = json.loads(part.content)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(decoded, Mapping):
+                continue
+            if decoded.get("state") not in _CITABLE_TOOL_STATES:
+                continue
+            evidence_id = decoded.get("evidence_id")
+            if isinstance(evidence_id, str) and evidence_id:
+                ids.add(evidence_id)
+    return ids
+
+
+@dataclass(kw_only=True)
+class ResearchEvidenceStateCapability(AbstractCapability[Any]):
+    """把「可引用来源 / 工具证据 ID 白名单」作为原生能力状态随请求发给模型。
+
+    痛点：长研究触发压缩后早期工具返回被清空或改写，模型忘记精确 ``evidence_id``
+    拼写，提交成果时被 :class:`ResearchVerification` 判 ``source_not_in_context``
+    打回并耗尽重试。本能力经 ``get_state()`` 在**每次模型请求前**重算当前白名单：
+
+    - 未变化时框架零新增（不破坏 prompt cache），新增时只发极短 JSON Patch，压缩
+      丢弃早期历史后框架自动全量重申，模型不会「忘词」；
+    - ``tool_evidence_ids`` 取「内存 ``deps.evidence`` ∪ 持久历史 ``ToolReturnPart``
+      重建」的并集：DBOS 重放跳过工具体时内存为空，历史重建仍给出同一份 ID，重放
+      不分叉；
+    - 值只含确定性 ID 白名单，**不含任何外部新闻/PDF/MCP 原文正文**，故以
+      ``'operator'`` 权威（应用自身声音）发送不会把外部不可信正文提升为系统权威
+      （R21 白名单语义、R9 不泄露正文）。
+
+    ``get_state()`` 运行在 workflow 代码与每次重放中，只读 ``ctx.deps`` /
+    ``ctx.messages``，不读时钟、不取随机数、不做 IO。
+    """
+
+    allowed_source_ids: frozenset[str]
+    #: 本轮内存证据收集器；``ctx.deps`` 提供同源实例时以其为准（同一运行内一致）。
+    evidence: EvidenceCollector | None = None
+    id: str | None = "research_evidence_state"
+
+    def get_state(self, ctx: RunContext[Any]) -> Mapping[str, Any]:
+        collector = getattr(ctx.deps, "evidence", None)
+        if not isinstance(collector, EvidenceCollector):
+            collector = self.evidence
+        memory_ids = collector.ids if collector is not None else frozenset()
+        tool_ids = sorted(memory_ids | _evidence_ids_from_messages(getattr(ctx, "messages", ())))
+        return {
+            "citable_evidence_registry": {
+                "frozen_source_ids": sorted(self.allowed_source_ids),
+                "tool_evidence_ids": tool_ids,
+            }
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,6 +237,14 @@ class ResearchVerification:
         # harness 同时支持 (ctx, output) / (output) 两种签名；运行时按参数个数自适应，
         # 静态类型只声明了前者，故此处收敛为 Any（语义不变）。
         return OutputGuardrail(guard=cast(Any, _guard), id="research_verification")
+
+    def state_capability(self) -> ResearchEvidenceStateCapability:
+        """与本核验器同源的白名单能力状态（压缩后模型仍记得精确 ``evidence_id``）。"""
+
+        return ResearchEvidenceStateCapability(
+            allowed_source_ids=self.allowed_source_ids,
+            evidence=self.evidence,
+        )
 
     async def _guard_output(self, report: LeafResearchReport) -> GuardrailResult:
         outcome = await self.evaluate(report)

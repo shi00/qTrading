@@ -6,6 +6,7 @@ from typing import Any, cast
 
 import pytest
 from core.agent_types import AgentErrorCode, AgentServiceError
+from core.prompt_base import CONVERSATION_SEARCH_WHEN_DEFAULT
 from pydantic_ai_harness.conversation_search import ConversationSearch, SearchableHistorySource
 from pydantic_ai_harness.memory import Memory, PostgresMemoryStore
 
@@ -61,6 +62,34 @@ class TestCapabilities:
         # 且不改写 max_scanned_messages（原生对可检索源传非默认值直接 UserError）。
         assert isinstance(recall.source, SearchableHistorySource)
         assert recall.max_scanned_messages == 2000
+
+    def test_recall_search_timing_is_when_needed(self) -> None:
+        """检索时机固定为按需（`when_needed`），提示同时给出调用与不调用条件。"""
+
+        services = _services(_FakeDao())
+        _bind(services)
+
+        recall = cast(ConversationSearch[Any], services.capabilities("scope-a")[1])
+
+        assert recall.search_when == CONVERSATION_SEARCH_WHEN_DEFAULT == "when_needed"
+        instructions = recall.get_instructions()
+        assert isinstance(instructions, str)
+        # 调用条件：任务依赖此前的讨论。
+        assert "depends on earlier work" in instructions
+        # 不调用条件：任务看似完整时也只在与历史对象有关时才先查（避免无脑检索）。
+        assert "Even when a task looks fully specified" in instructions
+        # 未开启「动手前必查」，不对每轮任务强制检索（省钱、少浪费步数）。
+        assert "Before acting" not in instructions
+
+    def test_free_text_search_timing_is_rejected_by_native_contract(self) -> None:
+        """原生 `search_when` 只接受 `'when_needed'` / `'always'`，自由文本提示直接拒收。"""
+
+        with pytest.raises(ValueError, match="search_when"):
+            ConversationSearch(
+                AgentDaoHistorySource(_FakeDao(), user_scope="scope-a"),
+                scope="all",
+                search_when=cast(Any, "当用户提到过往研究结论时调用"),
+            )
 
     def test_without_dao_only_memory_is_mounted(self) -> None:
         services = _services()

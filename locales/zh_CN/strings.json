@@ -867,6 +867,8 @@
     "agent_research_clarification_option_fmt": "备选：{option}",
     "agent_research_clarification_next_turn": "答复已保存，将在下一次提问时带上",
     "agent_research_leaf_answer_incomplete": "还有问题未作答，请选择选项或填写自定义答复",
+    "agent_failure_tool_retries_exceeded": "模型多次传错工具参数或调用了不可用的工具。请检查工具参数，或换用工具调用能力更强的模型后重试。",
+    "agent_failure_output_retries_exceeded": "成果未通过结构与引用校验（多次重试仍不合格）。请补充更完整的资料，或换用推理能力更强的模型后重试。",
     "agent_research_leaf_custom_label": "自定义答复（与选项互斥）",
     "agent_research_answer_hint": "输入答复",
     "agent_research_answer_label": "答复内容",

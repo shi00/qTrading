@@ -42,8 +42,10 @@ from pydantic_ai.exceptions import (
     IncompleteToolCall,
     ModelFeatureUnsupportedError,
     ModelRequestRejectedError,
+    OutputRetriesExceeded,
     OutputTokenLimitExceeded,
     RunTimedOut,
+    ToolRetriesExceeded,
 )
 from pydantic_ai.messages import ModelResponse
 from pydantic_ai.settings import ModelSettings
@@ -64,16 +66,25 @@ from core.agent_types import (
     decode_json_doc,
     is_digest,
     json_doc,
+    redacted_user_id,
 )
 from core.model_management_types import ModelTurnProtocolError
-from services.agent_service.builtin_read_tools import BuiltinReadScope, build_builtin_read_tools
+from services.agent_service.builtin_read_tools import (
+    BUILTIN_READ_TOOL_NAMES,
+    BuiltinReadScope,
+    build_builtin_read_tools,
+)
 from services.agent_service.capability_wiring import (
     build_leaf_request_capabilities,
     resolve_leaf_thinking_policy,
     resolve_prompt_cache_settings,
 )
 from services.agent_service.skills import ManagedSkillStore, SkillManifest, SkillVersionRef
-from services.agent_service.guardrail_wiring import build_leaf_guardrails
+from services.agent_service.guardrail_wiring import (
+    build_artifact_scanner,
+    build_leaf_guardrails,
+    build_prompt_injection_auditor,
+)
 from services.agent_service.leaf_output import LeafResearchReport, build_leaf_output_type, goal_coverage_for
 from services.agent_service.leaf_runtime import (
     AGENT_RESEARCH_SCENARIO_ID,
@@ -112,6 +123,7 @@ __all__ = [
     "LEAF_BINDING_REVISION_UNAVAILABLE",
     "LEAF_DEADLINE_EXHAUSTED",
     "LEAF_EMPTY_RESULT",
+    "LEAF_FAILURE_GUIDANCE_KEYS",
     "LEAF_INPUT_DIGEST_MISSING",
     "LEAF_MODEL_FAILED",
     "LEAF_MODEL_FEATURE_UNSUPPORTED",
@@ -120,6 +132,7 @@ __all__ = [
     "LEAF_MODEL_REF_UNAVAILABLE",
     "LEAF_MODEL_REQUEST_REJECTED",
     "LEAF_MODEL_TRUNCATED",
+    "LEAF_OUTPUT_RETRIES_EXCEEDED",
     "LEAF_POLICY_DENIED",
     "LEAF_PREDECESSOR_ARTIFACT_UNAVAILABLE",
     "LEAF_RESULT_KIND",
@@ -131,6 +144,7 @@ __all__ = [
     "LEAF_TIMEOUT_UNAVAILABLE",
     "LEAF_TOOL_BUDGET_EXCEEDED",
     "LEAF_TOOL_RESULT_NOT_SAVED",
+    "LEAF_TOOL_RETRIES_EXCEEDED",
     "LEAF_TOOL_SETUP_FAILED",
     "LEAF_WRAPPED_UP_BY_LIMIT",
     "DaoLeafAttributionReader",
@@ -149,6 +163,7 @@ __all__ = [
     "build_frozen_skill_provider",
     "build_leaf_agent_runner",
     "build_leaf_ask_user",
+    "leaf_failure_guidance_key",
     "run_leaf_agent",
 ]
 
@@ -156,6 +171,9 @@ __all__ = [
 LEAF_AGENT_NAME: Final[str] = "qtrading_research"
 #: 叶成果类别（研究答复，不冒充股票 final/candidate；按角色映射属后续分片）。
 LEAF_RESULT_KIND: Final[str] = "explanation"
+
+#: 外部非结构化文本的内置只读工具（新闻 / 用户研报资料）：注入审计的固定覆盖面。
+_EXTERNAL_TEXT_BUILTIN_TOOLS: Final[frozenset[str]] = frozenset({"read_scoped_news", "read_prepared_source"})
 
 #: 叶消费的设置页研究角色键：叶是「子研究角色」（默认正文 + 用户追加的唯一来源）。
 LEAF_ROLE_PROMPT_KEY: Final[str] = "sub"
@@ -196,9 +214,30 @@ LEAF_MODEL_FEATURE_UNSUPPORTED: Final[str] = "leaf_model_feature_unsupported"
 #: 提供方确定内容拒绝（完成的模型回合，Executor 已 halt 且保住用量）：与协议 /
 #: 普通模型失败分类不同，不保存成果；拒绝原文不进入终态 / 日志（R9/R21）。
 LEAF_MODEL_REFUSED: Final[str] = "leaf_model_refused"
+#: 工具调用重试耗尽（模型反复传错参 / 调不存在或不可用工具）：与输出校验重试区分，
+#: UI 据此引导检查工具参数或换工具能力更强的模型。
+LEAF_TOOL_RETRIES_EXCEEDED: Final[str] = "leaf_tool_retries_exceeded"
+#: 输出重试耗尽（成果未过结构 / 引用校验）：引导检查资料完整度或换更强推理模型。
+LEAF_OUTPUT_RETRIES_EXCEEDED: Final[str] = "leaf_output_retries_exceeded"
 #: 预算将尽由 ``WrapUpAtLimits`` 收尾（成果可保存但**未完成**：partial + 缺口，
 #: 不伪造成 complete，R21）。
 LEAF_WRAPPED_UP_BY_LIMIT: Final[str] = "leaf_wrapped_up_by_limit"
+
+#: 失败错误码 → i18n 处置文案键（UI 据此按当前 locale 渲染可执行修复引导）。
+#: 仅收录「用户可自行处置」的两类重试耗尽错误码（2.84.0 拆分的价值即在此）；
+#: 其余错误码属运行期/提供方故障，不引导用户改参数，故不入表（缺省返回 ``None``）。
+LEAF_FAILURE_GUIDANCE_KEYS: Final[Mapping[str, str]] = {
+    LEAF_TOOL_RETRIES_EXCEEDED: "agent_failure_tool_retries_exceeded",
+    LEAF_OUTPUT_RETRIES_EXCEEDED: "agent_failure_output_retries_exceeded",
+}
+
+
+def leaf_failure_guidance_key(error_code: str | None) -> str | None:
+    """失败错误码 → i18n 处置文案键；无可执行引导时返回 ``None``（不伪造文案）。"""
+    if error_code is None:
+        return None
+    return LEAF_FAILURE_GUIDANCE_KEYS.get(error_code)
+
 
 #: 叶内澄清等待上限（秒）：与叶剩余期限取小，避免追问吃光整轮预算。
 LEAF_ASK_USER_MAX_TIMEOUT_SECONDS: Final[float] = 300.0
@@ -508,21 +547,39 @@ def _materialize_skill_session(store: ManagedSkillStore, refs: Sequence[SkillVer
     names = [manifest.name for _, manifest in verified]
     if len(set(names)) != len(names):
         raise ValueError("frozen skills contain duplicate names")
+    # OPT-03a：第三方导入的 ``SKILL.md`` 属不可信文本。原生 ``Skills(scanner=...)``
+    # 命中威胁时只发 ``UserWarning`` 并**静默剔除**该技能，这会违背本项目「受理
+    # manifest 冻结的技能缺任一即零外发失败」契约，故先逐份显式扫描，命中即
+    # fail-closed（上层映射 ``LEAF_SKILL_UNAVAILABLE``），绝不静默少挂一个技能。
+    scanner = build_artifact_scanner()
+    for directory, manifest in verified:
+        scan = scanner.scan((directory / "SKILL.md").read_text(encoding="utf-8"), source=manifest.name)
+        if scan.flagged:
+            raise ValueError(f"frozen skill flagged by artifact scanner: {manifest.name}")
     view_root = Path(tempfile.mkdtemp(prefix="qtrading-skill-view-"))
     try:
         for directory, manifest in verified:
             target = view_root / manifest.name
             target.mkdir()
             shutil.copyfile(directory / "SKILL.md", target / "SKILL.md")
-        from pydantic_ai.workspaces import LocalWorkspaceBackend, WindowsWorkspaceBackend
+        from pydantic_ai.workspaces import (
+            AuthorityWorkspace,
+            LocalWorkspaceBackend,
+            WindowsWorkspaceBackend,
+            Workspace,
+        )
         from pydantic_ai_harness.skills import Skills
 
         # 原生 LocalWorkspaceBackend 在 POSIX 才允许；Windows 桌面使用官方 Windows 实现。
-        workspace = WindowsWorkspaceBackend(view_root) if sys.platform == "win32" else LocalWorkspaceBackend(view_root)
+        backend = WindowsWorkspaceBackend(view_root) if sys.platform == "win32" else LocalWorkspaceBackend(view_root)
+        # OPT-03a：第三方技能目录标为 ``'user'`` 权威——框架把技能目录与正文包进
+        # ``<pyai:data>`` 数据帧发送（``load_skill`` 正文只做用户文件归属的数据块），
+        # 绝不冒充系统/操作者指令（F12 协议级闭环）。
         capability = Skills(
             ".",
             include=set(names),
-            workspace=workspace,
+            workspace=AuthorityWorkspace(Workspace(backend), authority="user"),
+            scanner=scanner,
             missing_directories="error",
             duplicate_names="error",
             unknown_names="error",
@@ -626,6 +683,9 @@ class LeafAgentDeps:
     unknown_operation_refs: list[str] = field(default_factory=list, compare=False, repr=False)
     #: A-5a/C-1：本轮成功只读工具产出的证据文本（护栏据此允许引用工具结果）。
     evidence: EvidenceCollector = field(default_factory=EvidenceCollector, compare=False, repr=False)
+    #: OPT-03b：外部非结构化文本工具命中的注入嫌疑标记（稳定、去重前原样收集），
+    #: 终态落 ``data_warnings``（R21：已知不可信信号不得在持久化边界丢弃）。
+    security_warnings: list[str] = field(default_factory=list, compare=False, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1304,6 +1364,18 @@ async def run_leaf_agent(
             context.node.node_id,
         )
         return _failed(context, LEAF_MODEL_FEATURE_UNSUPPORTED)
+    if not supports_tools and (
+        context.node.source_refs or set(context.node.capabilities) & set(BUILTIN_READ_TOOL_NAMES)
+    ):
+        # 无工具叶的用户提示只含节点目标与前置摘要，**不含任何资料正文**：剥掉内置
+        # 只读工具强跑携带资料/要求查数的节点等于让模型盲写幻觉（R21/R24），零外发。
+        logger.warning(
+            "[LeafAgent] node needs scoped reads but model profile lacks function tools, "
+            "zero outbound (execution=%s node=%s)",
+            context.execution_id,
+            context.node.node_id,
+        )
+        return _failed(context, LEAF_MODEL_FEATURE_UNSUPPORTED)
     mcp_tools = tool_runtime.build_tools() if (tool_runtime is not None and supports_tools) else ()
     # A-5c：MCP 工具 >12 时延迟加载超出部分；无频次遥测时按只读优先 + 名称确定性保留。
     mcp_tools, deferred_loading = apply_deferred_tool_loading(mcp_tools) if supports_tools else (mcp_tools, False)
@@ -1327,6 +1399,7 @@ async def run_leaf_agent(
             connection_id=_authorized_connection_id(binding),
         ),
         tool_budget_total=MAX_TOOL_ROUNDS,
+        supports_tools=supports_tools,
     )
     # BUG-01：叶不设 run 级 timeout，时间将尽时的收尾由预算时钟驱动（逐请求判定）。
     capabilities = (
@@ -1431,7 +1504,39 @@ async def run_leaf_agent(
         evidence=deps.evidence,
         source_text=source_text_loader,
     )
-    capabilities = (*capabilities, verifier.guardrail())
+    capabilities = (*capabilities, verifier.state_capability(), verifier.guardrail())
+    if supports_tools and tools:
+        # OPT-03b：外部非结构化文本（新闻 / 用户研报 / 第三方 MCP 结果）挂原生审计
+        # 模式注入防护——命中只记稳定标记 + 脱敏日志，不剔除结果（不误杀正常研报），
+        # 标记随成果落 ``data_warnings`` 供人工复核（R21）。
+        security_warnings = deps.security_warnings
+
+        def _record_injection_suspect(ctx: Any, call: Any, verdict: Any) -> None:
+            marker = f"tool_injection_suspect:{call.tool_name}"
+            if marker not in security_warnings:
+                security_warnings.append(marker)
+            # R9：只记工具名 / 风险级别 / 命中类别数，不落命中正文或模式片段。
+            logger.warning(
+                "[LeafAgent] external tool result flagged as prompt injection "
+                "(tool=%s risk=%s detections=%d execution=%s node=%s)",
+                call.tool_name,
+                getattr(verdict, "risk_level", "unknown"),
+                len(getattr(verdict, "detections", ()) or ()),
+                context.execution_id,
+                context.node.node_id,
+            )
+
+        # 覆盖面只取「外部非结构化文本」工具：新闻 / 用户研报资料 + 全部第三方 MCP
+        # 工具；内置结构化只读工具（行情、财报、标的概览）不进审计，避免结构化数据
+        # 里出现的普通文字被误判成注入而污染 ``data_warnings``。
+        external_tool_names = tuple(
+            tool.name
+            for tool in tools
+            if tool in mcp_tools or getattr(tool, "name", None) in _EXTERNAL_TEXT_BUILTIN_TOOLS
+        )
+        auditor = build_prompt_injection_auditor(tools=external_tool_names, on_detection=_record_injection_suspect)
+        if auditor is not None:
+            capabilities = (*capabilities, auditor)
 
     base_model_settings = resolve_prompt_cache_settings(
         binding.snapshot,
@@ -1492,6 +1597,9 @@ async def run_leaf_agent(
             deps=deps,
             model_settings=settings,
             usage_limits=_leaf_usage_limits(),
+            # OPT-06：原生 ``user_id`` 只收不可逆脱敏标识（R9：不把明文用户域写入
+            # 模型请求归属/持久会话元数据）。
+            user_id=redacted_user_id(deps.user_scope),
         )
         if binding.budget is None:
             return await run
@@ -1591,6 +1699,29 @@ async def run_leaf_agent(
             context.node.node_id,
         )
         return _failed(context, code)
+    except ToolRetriesExceeded as e:
+        # R9：``last_cause='unknown_tool'`` 时 ``e.tool_name`` 是模型编造的不可信文本，
+        # 日志只记原因与重试上限，不落臆造工具名（只记固定占位）。
+        tool_label = "<model-invented>" if e.last_cause == "unknown_tool" else e.tool_name
+        logger.warning(
+            "[LeafAgent] tool retries exhausted (cause=%s tool=%s max_retries=%s execution=%s node=%s)",
+            e.last_cause,
+            tool_label,
+            e.max_retries,
+            context.execution_id,
+            context.node.node_id,
+        )
+        return _failed(context, LEAF_TOOL_RETRIES_EXCEEDED)
+    except OutputRetriesExceeded as e:
+        # 输出重试耗尽（成果未过结构 / 引用校验）：与工具重试分开，UI 指引不同。
+        logger.warning(
+            "[LeafAgent] output retries exhausted (cause=%s max_retries=%s execution=%s node=%s)",
+            e.last_cause,
+            e.max_retries,
+            context.execution_id,
+            context.node.node_id,
+        )
+        return _failed(context, LEAF_OUTPUT_RETRIES_EXCEEDED)
     except UnexpectedModelBehavior as e:
         logger.warning(
             "[LeafAgent] leaf model turn failed: %s (execution=%s node=%s)",
@@ -1684,7 +1815,9 @@ async def run_leaf_agent(
         coverage=None,
         missing_fields=tuple(item for item in report.missing_fields if item.strip()),
         failed_signal_dates=(),
-        data_warnings=verification.data_warnings,
+        # R21/BT-03：可信度元数据必须在持久化边界保留——验证缺口 + 外部工具注入
+        # 可疑标记（去重保序）一并落库，供成果卡与人工复核展示，不得丢弃。
+        data_warnings=tuple(dict.fromkeys((*verification.data_warnings, *deps.security_warnings))),
         limitations=tuple(item for item in report.limitations if item.strip()),
         verification_state=verification.verification_state,
         execution_state="partial" if wrap_up_limit is not None else "complete",

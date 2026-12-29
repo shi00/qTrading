@@ -33,6 +33,7 @@ from typing import Any, Final, Protocol, cast
 
 from core.agent_types import DataConsentBinding, DataConsentState
 from core.model_management_types import ExecutionSnapshot
+from dbos import DBOS
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering
 from pydantic_ai.messages import ModelRequest, OperatorSource, OperatorText
 from pydantic_ai.models import ModelRequestContext
@@ -42,10 +43,6 @@ from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.compaction import (
     CompactOnRequest,
     FallbackCompaction,
-    RelevanceCompaction,
-    ResetCompaction,
-    SummarizingCompaction,
-    TieredCompaction,
 )
 from pydantic_ai_harness.wrap_up_at_limits import DEFAULT_WRAP_UP_PROMPT, WrapUpPart
 
@@ -237,6 +234,33 @@ def require_leaf_turn_timeout(binding: LeafModelBinding) -> float:
     return _require_remaining(binding.deadline)
 
 
+def _in_workflow_code() -> bool:
+    """当前是否在 DBOS workflow 代码内执行（而非 step 内部或普通调用）。
+
+    workflow 代码在崩溃重放时会重新执行；step 结果则从持久 journal 读回。因此只有
+    workflow 代码内才必须把「读活体时钟」的判定外移到 step。
+    """
+
+    return DBOS.workflow_id is not None and DBOS.step_id is None
+
+
+@DBOS.step(name="agent_leaf_budget_wrap_up_check")
+async def _check_leaf_budget_wrap_up_step(deadline: float, margin_seconds: float) -> bool:
+    """把「本轮是否进入超时收尾」固化为 durable step（重放直接读录制值）。
+
+    只接收可 PORTABLE 序列化的纯 ``float``；活体单调时钟只在本 step 体内读取一次，
+    其结果被 DBOS 录制，重放时不再重新计算，消除「同一轮判定翻转」的重放分叉
+    （LIVE-04）。预算时钟存在时以时钟为准（吸收人答/审批等待），否则退回绑定期限。
+    """
+
+    clock = current_leaf_budget()
+    try:
+        remaining = clock.remaining() if clock is not None else _require_remaining(deadline)
+    except (LeafDeadlineUnavailableError, LeafDeadlineExhaustedError):
+        return False
+    return remaining <= margin_seconds
+
+
 @dataclass(kw_only=True)
 class LeafBudgetWrapUp(AbstractCapability[Any]):
     """剩余期限进入收尾余量时把本次请求变成最后一次（抢救 ``partial`` 成果）。
@@ -268,22 +292,17 @@ class LeafBudgetWrapUp(AbstractCapability[Any]):
             raise ValueError("prompt must be non-empty text")
 
     def get_ordering(self) -> CapabilityOrdering:
-        """包在会发模型请求的压缩能力之内（与原生 ``WrapUpAtLimits`` 同序）。
+        """包在仍在 ``before_model_request`` 发请求的压缩能力之内（与原生 ``WrapUpAtLimits`` 同序）。
 
-        摘要/剪枝请求一旦计费即消耗预算：先让压缩发生，再由收尾判断「这一步是不是
+        摘要类压缩（``SummarizingCompaction`` / ``RelevanceCompaction`` /
+        ``TieredCompaction`` / ``ResetCompaction``）自 2.81.0 起只在 ``compact_history``
+        运行，不再参与请求前排序，故只保留仍在该钩子发请求的兜底链与主动压缩。
+
+        收尾请求一旦计费即消耗预算：先让压缩发生，再由收尾判断「这一步是不是
         最后一次」，否则压缩前的长请求也可能被算进收尾余量（重复收尾或预算误判）。
         """
 
-        return CapabilityOrdering(
-            wrapped_by=[
-                SummarizingCompaction,
-                RelevanceCompaction,
-                TieredCompaction,
-                FallbackCompaction,
-                ResetCompaction,
-                CompactOnRequest,
-            ]
-        )
+        return CapabilityOrdering(wrapped_by=[FallbackCompaction, CompactOnRequest])
 
     async def before_model_request(
         self, ctx: RunContext[Any], request_context: ModelRequestContext
@@ -296,12 +315,17 @@ class LeafBudgetWrapUp(AbstractCapability[Any]):
         # 无函数工具时模型本就没有下一步动作可省，注入收尾指令只会把完整成果误标 partial。
         if not request_context.model_request_parameters.function_tools:
             return request_context
-        try:
-            remaining = require_leaf_turn_timeout(self.binding)
-        except (LeafDeadlineUnavailableError, LeafDeadlineExhaustedError):
-            # 期限不可核验/已耗尽：由模型桥按同一事实零外发失败，这里不猜预算。
-            return request_context
-        if remaining > self.margin_seconds:
+        if _in_workflow_code():
+            # LIVE-04：DBOS workflow 代码内禁止裸读活体单调时钟（重放时同一轮判定可能
+            # 翻转，改变历史与 tool_choice）。判定改由 durable step 固化为录制值。
+            due = await _check_leaf_budget_wrap_up_step(float(self.binding.deadline), float(self.margin_seconds))
+        else:
+            try:
+                due = require_leaf_turn_timeout(self.binding) <= self.margin_seconds
+            except (LeafDeadlineUnavailableError, LeafDeadlineExhaustedError):
+                # 期限不可核验/已耗尽：由模型桥按同一事实零外发失败，这里不猜预算。
+                return request_context
+        if not due:
             return request_context
         ctx.enqueue(
             WrapUpPart(content=OperatorText(self.prompt), source=OperatorSource(), scope="request", limit="timeout")

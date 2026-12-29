@@ -1,6 +1,7 @@
-"""AgentDao 历史召回只读面：会话目录 + 公开消息语料。
+"""AgentDao 历史召回只读面：会话目录 + 公开消息语料 + 定向检索范围。
 
-覆盖：行映射、已清理会话空语料、参数校验不改动数据库、``search_text`` 空值跳过。
+覆盖：行映射、已清理会话空语料、参数校验不改动数据库、``search_text`` 空值跳过，
+以及 LIVE-06 的检索范围（分支覆盖继承前缀 / 源会话已清理只搜自身 / 非分支收窄）。
 """
 
 from __future__ import annotations
@@ -196,3 +197,83 @@ class TestReadHistoryMessages:
         assert [(item.role, item.text) for item in messages] == [("user", "分支首问")]
         # 空前缀不查询源会话，只查分支自身。
         assert len(conn.statements) == 2
+
+
+class TestSearchHistoryMessagesScope:
+    """LIVE-06：定向检索的会话范围（分支覆盖继承前缀 / 源已清理 / 非分支收窄）。"""
+
+    async def test_branch_scope_covers_inherited_prefix(self) -> None:
+        branch = SimpleNamespace(
+            parent_session_id="s-parent",
+            branch_metadata={
+                "schema_version": 1,
+                "source_session_id": "s-parent",
+                "source_message_id": "m2",
+                "source_message_version": 1,
+                "causal_cutoff_message_id": "m2",
+            },
+            cleaned_at=None,
+        )
+        hits = [SimpleNamespace(session_id="s-parent", session_seq=1)]
+        window = [SimpleNamespace(session_seq=1, role="user", search_text="父会话命中", occurred_at=_moment(1))]
+        dao, conn = _dao(
+            _Result(first=branch),
+            _Result(first=SimpleNamespace(cleaned_at=None)),
+            _Result(first=SimpleNamespace(session_id="s-parent", session_seq=2)),
+            _Result(rows=hits),
+            _Result(rows=window),
+        )
+
+        matches = await dao.search_history_messages(user_scope="user-1", query="命中", session_id="s-branch")
+
+        assert [(match.session_id, match.first_seq) for match in matches] == [("s-parent", 1)]
+        assert [row.text for row in matches[0].messages] == ["父会话命中"]
+        hits_sql = str(conn.statements[3])
+        assert " OR " in hits_sql
+        # 窗口查询合并为单次往返（不再 before/after 串行两次）。
+        assert len(conn.statements) == 5
+
+    async def test_cleaned_source_searches_branch_rows_only(self) -> None:
+        branch = SimpleNamespace(
+            parent_session_id="s-parent",
+            branch_metadata={
+                "schema_version": 1,
+                "source_session_id": "s-parent",
+                "source_message_id": "m2",
+                "source_message_version": 1,
+                "causal_cutoff_message_id": "m2",
+            },
+            cleaned_at=None,
+        )
+        hits = [SimpleNamespace(session_id="s-branch", session_seq=1)]
+        window = [SimpleNamespace(session_seq=1, role="user", search_text="分支命中", occurred_at=_moment(1))]
+        dao, conn = _dao(
+            _Result(first=branch),
+            _Result(first=SimpleNamespace(cleaned_at=_moment(3))),
+            _Result(rows=hits),
+            _Result(rows=window),
+        )
+
+        matches = await dao.search_history_messages(user_scope="user-1", query="命中", session_id="s-branch")
+
+        assert [(match.session_id, match.first_seq) for match in matches] == [("s-branch", 1)]
+        # 父会话已清理：不解析截点（截点消息可能已删），只查会话行 + 命中 + 单次窗口。
+        assert len(conn.statements) == 4
+        assert " OR " not in str(conn.statements[2])
+
+    async def test_cleaned_or_unknown_target_session_is_empty(self) -> None:
+        dao, conn = _dao(_Result(first=None))
+
+        assert await dao.search_history_messages(user_scope="user-1", query="命中", session_id="s-x") == ()
+        assert len(conn.statements) == 1
+
+    async def test_non_branch_scope_narrows_to_single_session(self) -> None:
+        session = SimpleNamespace(parent_session_id=None, branch_metadata=None, cleaned_at=None)
+        hits = [SimpleNamespace(session_id="s-1", session_seq=2)]
+        window = [SimpleNamespace(session_seq=2, role="assistant", search_text="命中", occurred_at=_moment(1))]
+        dao, conn = _dao(_Result(first=session), _Result(rows=hits), _Result(rows=window))
+
+        matches = await dao.search_history_messages(user_scope="user-1", query="命中", session_id="s-1")
+
+        assert [(match.session_id, match.first_seq) for match in matches] == [("s-1", 2)]
+        assert " OR " not in str(conn.statements[1])

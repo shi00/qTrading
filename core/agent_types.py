@@ -173,6 +173,18 @@ def is_digest(value: object) -> bool:
     return isinstance(value, str) and _DIGEST_RE.fullmatch(value) is not None
 
 
+def redacted_user_id(user_scope: str) -> str:
+    """把用户域换成不可逆的对外用户标识（2.84.0 ``Agent.run(user_id=...)``，OPT-06）。
+
+    原生 ``user_id`` 会进入模型请求归属、能力与审计视图；直接传明文用户域即违反
+    R9（个人信息外发/落库）。此处返回 ``sha256("uid:<user_scope>")`` 前 16 位十六
+    进制，同一用户稳定、不可反推，天然符合「应用自有身份 → 运行期标识」的映射要求。
+    空/非字符串用户域按调用方既有校验处理，本函数不做兜底（不伪造成合法标识）。
+    """
+
+    return sha256_hex(f"uid:{user_scope}")[:16]
+
+
 def require_identity(value: object, field_path: str) -> str:
     """非空 str 身份（S 类型）：不 trim、不改 Unicode；空串/非 str 拒绝。"""
 

@@ -194,13 +194,30 @@
 
 `DaoResearchBoundaryPolicyProvider.__call__` 在每次模型请求前 `read_boundary_source_keys(user_scope, execution_id)`：**纯只读**，不写任何事实，判定始终按当次来源状态（fail-closed），重放重复执行不改变结论、不产生重复副作用，且该查询不计入模型/工具副作用计数。**结论：维持现状，不 step 化**；升级触发：该读开始写入、或单次读成本进入热路径显著影响时，改为 `DBOS.run_step_async` 记录（注意届时需接受「重放取录制结果而非当次来源状态」的语义变化）。
 
+## 3-5 可抢占 step 取消的证据链（2026-12-28）
+
+**问题**：叶内模型回合以 `StepConfig(preemptible=True)` 登记（用户取消必须能立刻打断在途流式请求）。实测（真 DBOS 3.7.0 + 真 PG，`tests/integration/test_agent_leaf_cancel_evidence.py::TestPreemptibleCancelProbe`）：在途可抢占 step 被取消后**不写任何 step 行**，且取消后任何后续 step 都被拒绝（`DBOSWorkflowCancelledError`「Aborting function」）。因此「取消 → 无 `agent_leaf_terminal` 记录 → 父投影 `unknown` + `exit_verified=False`」会让父 DAG 票据**永久占用**（`unknown` 非终态，收敛循环永不结束）。
+
+**决策**：新增叶启动证据 step `agent_leaf_started`（`record_leaf_started`，在叶运行之前登记，只解码核验载荷、不投影业务成果），父侧证据读取改为三值 `(已进入执行, 已有成果记录, 已落盘成果)`，取消态据此二分：
+
+| 取消时的落盘事实 | 父投影 | 依据 |
+|---|---|---|
+| 有启动记录、无成果记录 | `failed` / `leaf_workflow_cancelled`，`exit_verified=True`（票据放空） | 取消语义保证可抢占 step 先被 cancel + await 才抛出；取消后 DBOS 拒绝任何后续 step，叶不可能再产出成果，故「无成果」即最终事实 |
+| 无任何记录（启动隔离取消、从未执行） | `unknown` / `leaf_workflow_exit_unverified`，`exit_verified=False`（票据保持占用） | 无记录不能证明实际退出，不得报 `ended` 或放空树级额度（R21） |
+
+**不变项**：未捕获 `CancelledError` 的传播路径不改写（R2）；`DBOSWorkflowCancelledError` 不在叶内被捕获后继续执行（取消后 DBOS 本身拒绝后续 step，捕获也无法收尾）；有落盘成果的取消/错误仍按真实成果投影（含 `partial`）。
+
+**版本**：`AGENT_WORKFLOW_CODE_REVISION` 升 `"10"`——叶 workflow 步骤序列新增启动证据 step，须隔离升级前后的在途叶。
+
+**验收**：`tests/integration/test_agent_leaf_cancel_evidence.py`（真 PG + 真 DBOS：探针两条 + 真实 `run_leaf_workflow` 取消收敛）；单测 `tests/unit/services/test_agent_workflows.py` 的启动证据/三值证据/取消二分投影用例。
+
 ## 风险与缓解
 
 | 风险 | 影响 | 缓解 |
 |---|---|---|
 | 工作流代码仍有隐藏非确定性（时钟、DB 读、MCP 目录、缓存键、事件流） | 重放错位/重复副作用 | 3-0 spike + step 化清单逐项审计；新增 workflow-side 确定性单测；不确定处一律 step 化，不用注释豁免 |
 | 期限与人类等待预算 | 重放后立即超时、已批准任务失败 | 3-1a 已验证墙钟 epoch + step 判定 + 等待延长可行；3-1 移除外层 run timeout，改按请求/工具超时派生，并以重放单测锁定 |
-| 冻结 step 名与证据链变更 | 在途工作流恢复失败或结论误报 | 新增 `agent_leaf_terminal`，旧 `agent_leaf_execute` 只读兼容；`AGENT_WORKFLOW_CODE_REVISION` 升版隔离；取消/错误路径仍按「无落盘 = 未核退出」处理（R04） |
+| 冻结 step 名与证据链变更 | 在途工作流恢复失败或结论误报 | 新增 `agent_leaf_terminal`，旧 `agent_leaf_execute` 只读兼容；`AGENT_WORKFLOW_CODE_REVISION` 升版隔离；取消/错误路径按「无落盘 = 未核退出」处理（R04）；3-5 起以启动证据 step 区分「已进入执行但被取消（已核退出、票据放空）」与「从未执行（未知）」 |
 | 并发审批 step 位次漂移 | 重放取到他人结果 | 审批顺序化（D5）；spike 验证 |
 | 事件流 handler 兼容性 | 观察面丢失或重放错位 | 能力构造时绑定或显式禁用；不允许静默降级 |
 | `admit_usage` 重复计数 | 额度与计费失真 | **3-4 已修复**：准入计数与决定/operation 落库合并为单事务（`admit_usage_and_save_tool_decision`），重放按 `decision_id` 命中既有决定即零计数；额度拒绝/并发冲突整体回滚，不残留计数（D6） |

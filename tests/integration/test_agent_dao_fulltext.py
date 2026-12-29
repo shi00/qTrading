@@ -84,6 +84,52 @@ async def _record_message(
     return fact.session_seq
 
 
+async def _record_session_event(dao: AgentDao, native_event_id: str, *, session_id: str, subject_revision: int) -> int:
+    """记录一条非公开事件（占用 ``session_seq``，公开消息序号因此出现空洞）。"""
+
+    request = RecordEventRequest(
+        user_scope=USER_SCOPE,
+        session_id=session_id,
+        message_id=f"m-{native_event_id}",
+        native_event_id=native_event_id,
+        event_kind=EventKind.SESSION_CHANGED,
+        subject_id=session_id,
+        subject_revision=subject_revision,
+        payload_kind="session_changed.v1",
+        payload_canonical_json=json_doc({"revision": subject_revision}),
+        occurred_at="2026-06-01T12:00:00.000000Z",
+    )
+    fact = await dao.record_event(request)
+    return fact.session_seq
+
+
+async def _seed_branch(
+    dao: AgentDao, *, source_session_id: str, cutoff_message_id: str | None, session_id: str = "s-branch"
+) -> None:
+    """按 revise 分支不复制正文的语义播种分支会话（冻结源会话 + 因果截点）。"""
+
+    from sqlalchemy import insert
+
+    from data.persistence.models import AgentSession
+
+    async with dao.engine.begin() as conn:
+        await conn.execute(
+            insert(AgentSession).values(
+                user_scope=USER_SCOPE,
+                session_id=session_id,
+                title="分支会话",
+                parent_session_id=source_session_id,
+                branch_metadata={
+                    "schema_version": 1,
+                    "source_session_id": source_session_id,
+                    "source_message_id": cutoff_message_id,
+                    "source_message_version": 1,
+                    "causal_cutoff_message_id": cutoff_message_id,
+                },
+            )
+        )
+
+
 async def _search_text_of(dao: AgentDao, message_id: str) -> str | None:
     from sqlalchemy import select
 
@@ -297,3 +343,72 @@ class TestSearchHistoryMessages:
         assert row is not None
         assert "public_message_saved" in row.indexdef
         assert "(user_scope, session_id, session_seq)" in row.indexdef
+
+
+class TestBranchSessionSearch:
+    """LIVE-06：分支会话定向召回必须覆盖继承前缀（分支不复制父会话正文）。"""
+
+    async def test_branch_search_covers_inherited_prefix_and_excludes_after_cutoff(self, real_embedded_pg) -> None:
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
+        await _seed_session(dao, "s-parent")
+        await _record_message(dao, "p1", search_text="父会话回撤阈值结论", session_id="s-parent")
+        await _record_message(dao, "p2", search_text="父会话第二问", session_id="s-parent")
+        await _record_message(dao, "p3", search_text="父会话截点之后的回撤阈值追问", session_id="s-parent")
+        await _seed_branch(dao, source_session_id="s-parent", cutoff_message_id="m-p2")
+        await _record_message(dao, "b1", search_text="分支自身回撤阈值复核", session_id="s-branch")
+
+        matches = await dao.search_history_messages(
+            user_scope=USER_SCOPE, query="回撤阈值", limit=10, context_lines=1, session_id="s-branch"
+        )
+
+        texts = [row.text for match in matches for row in match.messages]
+        assert "父会话回撤阈值结论" in texts  # 截点之前的父会话命中被覆盖
+        assert "分支自身回撤阈值复核" in texts
+        assert all("截点之后" not in text for text in texts)  # 截点之后零泄露
+
+    async def test_branch_search_context_survives_non_public_event_gaps(self, real_embedded_pg) -> None:
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
+        await _seed_session(dao, "s-parent")
+        await _record_message(dao, "g1", search_text="父会话第一问", session_id="s-parent")
+        assert await _record_session_event(dao, "gap-1", session_id="s-parent", subject_revision=1) == 2
+        await _record_message(dao, "g2", search_text="父会话回撤阈值结论", session_id="s-parent")
+        assert await _record_session_event(dao, "gap-2", session_id="s-parent", subject_revision=2) == 4
+        await _record_message(dao, "g3", search_text="父会话第二答", session_id="s-parent")
+        await _seed_branch(dao, source_session_id="s-parent", cutoff_message_id="m-g3")
+
+        matches = await dao.search_history_messages(
+            user_scope=USER_SCOPE, query="回撤阈值", limit=10, context_lines=1, session_id="s-branch"
+        )
+
+        # 公开消息序号 1/3/5 存在非公开事件空洞：范围扫描会少取上下文。
+        assert [[row.text for row in match.messages] for match in matches] == [
+            ["父会话第一问", "父会话回撤阈值结论", "父会话第二答"]
+        ]
+
+    async def test_branch_search_excludes_cleaned_source_history(self, real_embedded_pg) -> None:
+        from sqlalchemy import delete, update
+
+        from data.persistence.models import AgentMessage, AgentSession
+
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
+        await _seed_session(dao, "s-parent")
+        await _record_message(dao, "k1", search_text="父会话回撤阈值结论", session_id="s-parent")
+        await _record_message(dao, "k2", search_text="父会话第二问", session_id="s-parent")
+        await _seed_branch(dao, source_session_id="s-parent", cutoff_message_id="m-k2")
+        await _record_message(dao, "kb1", search_text="分支自身回撤阈值复核", session_id="s-branch")
+        # 真实清理：父会话标记已清理且正文删除（截点消息随之消失）。
+        async with dao.engine.begin() as conn:
+            await conn.execute(
+                update(AgentSession)
+                .where(AgentSession.user_scope == USER_SCOPE, AgentSession.session_id == "s-parent")
+                .values(cleaned_at=text("now()"))
+            )
+            await conn.execute(
+                delete(AgentMessage).where(AgentMessage.user_scope == USER_SCOPE, AgentMessage.session_id == "s-parent")
+            )
+
+        matches = await dao.search_history_messages(
+            user_scope=USER_SCOPE, query="回撤阈值", limit=10, session_id="s-branch"
+        )
+
+        assert [[row.text for row in match.messages] for match in matches] == [["分支自身回撤阈值复核"]]

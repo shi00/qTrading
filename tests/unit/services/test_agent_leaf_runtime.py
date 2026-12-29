@@ -648,28 +648,59 @@ class TestLeafBudgetWrapUp:
         assert updated is resumed
 
     async def test_ordering_places_wrap_up_inside_compactions(self) -> None:
-        """与原生 ``WrapUpAtLimits`` 同序：先压缩计费，再判断是否最后一次请求。"""
+        """与原生 ``WrapUpAtLimits`` 同序：先压缩计费，再判断是否最后一次请求。
 
-        from pydantic_ai_harness.compaction import (
-            CompactOnRequest,
-            FallbackCompaction,
-            RelevanceCompaction,
-            ResetCompaction,
-            SummarizingCompaction,
-            TieredCompaction,
-        )
+        LIVE-04：只在 ``compact_history`` 运行的摘要类压缩不再参与请求前排序。
+        """
+
+        from pydantic_ai_harness.compaction import CompactOnRequest, FallbackCompaction
 
         binding, _clock = self._binding(remaining=1.0)
         ordering = LeafBudgetWrapUp(binding=binding, margin_seconds=6.0).get_ordering()
 
-        assert ordering.wrapped_by == [
-            SummarizingCompaction,
-            RelevanceCompaction,
-            TieredCompaction,
-            FallbackCompaction,
-            ResetCompaction,
-            CompactOnRequest,
-        ]
+        assert ordering.wrapped_by == [FallbackCompaction, CompactOnRequest]
+
+    async def test_workflow_code_defers_decision_to_durable_step(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """LIVE-04：workflow 代码内不裸读活体时钟，判定经 durable step 固化。"""
+
+        from pydantic_ai_harness.wrap_up_at_limits import WrapUpPart
+
+        from services.agent_service import leaf_runtime
+
+        calls: list[tuple[float, float]] = []
+
+        async def _fake_step(deadline: float, margin_seconds: float) -> bool:
+            calls.append((deadline, margin_seconds))
+            return True
+
+        monkeypatch.setattr(leaf_runtime, "_in_workflow_code", lambda: True)
+        monkeypatch.setattr(leaf_runtime, "_check_leaf_budget_wrap_up_step", _fake_step)
+        binding, _clock = self._binding(remaining=5.0)
+        capability = LeafBudgetWrapUp(binding=binding, margin_seconds=6.0)
+        enqueued: list[Any] = []
+        ctx = SimpleNamespace(enqueue=lambda *parts, **_kwargs: enqueued.extend(parts))
+        request_context = self._request_context(function_tools=[object()], output_tools=[object()])
+
+        await capability.before_model_request(cast(Any, ctx), request_context)
+
+        # 纯 float 入参（PORTABLE 可序列化），由录制值决定是否收尾。
+        assert calls == [(binding.deadline, 6.0)]
+        assert len(enqueued) == 1
+        assert isinstance(enqueued[0], WrapUpPart)
+
+    async def test_durable_step_reads_clock_and_exhausted_deadline(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """step 体：有时钟以时钟为准；期限已耗尽/不可核验一律不收尾。"""
+
+        from services.agent_service import leaf_runtime
+
+        clock = LeafBudgetClock(asyncio.get_running_loop().time() + 1.0)
+        with set_current_leaf_budget(clock):
+            assert await leaf_runtime._check_leaf_budget_wrap_up_step(0.0, 5.0) is True
+            assert await leaf_runtime._check_leaf_budget_wrap_up_step(0.0, 0.5) is False
+        # 无时钟：按绑定期限判断；deadline=0 属不可核验 → False。
+        assert await leaf_runtime._check_leaf_budget_wrap_up_step(0.0, 5.0) is False
+        future = asyncio.get_running_loop().time() + 60.0
+        assert await leaf_runtime._check_leaf_budget_wrap_up_step(future, 5.0) is False
 
     async def test_unverifiable_deadline_leaves_request_untouched(self) -> None:
         """期限不可核验时不在此兜底：模型桥按同一事实零外发失败（R21）。"""

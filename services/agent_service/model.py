@@ -622,6 +622,7 @@ def build_chat_turn_request(
     tool_schema_version: str,
     model_call_id: str,
     default_timeout: float | None = None,
+    forced_tool_choice_unavailable_reason: str | None = None,
 ) -> ChatTurnRequest:
     """SDK 消息 → core ``ChatTurnRequest`` 一次投影（§6.3）。
 
@@ -706,7 +707,11 @@ def build_chat_turn_request(
         if allow_direct_output:
             effective_tool_choice = None
         elif effective_tools:
-            effective_tool_choice = "required"
+            # OPT-06：长尾 OpenAI-compatible 端点可能声明不支持强制工具调用
+            # （``supports_forced_tool_choice`` / 思考模式下不支持）。桥层**自解析**
+            # 的 required 按原生语义降级为不强制（只有显式 ``tool_choice`` 才应显式
+            # 失败）；否则收尾轮必然 400/422，partial 抢救一并失败。
+            effective_tool_choice = None if forced_tool_choice_unavailable_reason else "required"
         else:
             # 不允许直接输出又无任何可用工具：协议无法满足，显式拒绝（不空缺省）。
             raise ModelTurnProtocolError("invalid_field", "$.settings.tool_choice")
@@ -1280,6 +1285,23 @@ class GatewayModel(Model):
             return None
         return self._default_timeout_provider()
 
+    def _forced_tool_choice_unavailable_reason(self, settings: Mapping[str, Any] | None) -> str | None:
+        """OPT-06：本回合能否发送强制工具调用（原生 ``ModelProfile`` 事实）。
+
+        长尾 OpenAI-compatible 端点常在收尾交卷轮拒绝 ``tool_choice='required'``
+        （400/422）。原生 profile 已声明两类事实（``supports_forced_tool_choice`` /
+        ``supports_forced_tool_choice_with_thinking``），此处只读事实、不改判据：
+        声明不支持时桥层自解析的强制选择降级为不强制（与库对「框架自解析强制选择」
+        的降级语义一致）；未声明（空 profile）按支持处理，既有行为不变。
+        """
+
+        if not self.profile.get("supports_forced_tool_choice", True):
+            return "model does not support forcing tool use"
+        thinking = bool((settings or {}).get("thinking"))
+        if thinking and not self.profile.get("supports_forced_tool_choice_with_thinking", True):
+            return "model does not support forcing tool use while thinking is enabled"
+        return None
+
     async def request(
         self,
         messages: list[ModelMessage],
@@ -1300,6 +1322,7 @@ class GatewayModel(Model):
             tool_schema_version=self._tool_schema_version,
             model_call_id=self._next_model_call_id(),
             default_timeout=self._default_timeout_for(model_settings),
+            forced_tool_choice_unavailable_reason=self._forced_tool_choice_unavailable_reason(model_settings),
         )
         outcome = await self._executor.execute_chat_turn(request, self._snapshot, binding=self._binding, on_event=None)
         return self._response_from_outcome(outcome)
@@ -1327,6 +1350,7 @@ class GatewayModel(Model):
             tool_schema_version=self._tool_schema_version,
             model_call_id=self._next_model_call_id(),
             default_timeout=self._default_timeout_for(model_settings),
+            forced_tool_choice_unavailable_reason=self._forced_tool_choice_unavailable_reason(model_settings),
         )
         channel = _TurnChannel()
         streamed = GatewayStreamedResponse(

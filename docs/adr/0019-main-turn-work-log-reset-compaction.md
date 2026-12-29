@@ -89,6 +89,16 @@
 
 上方「备选方案」中否决「`ResetCompaction` 作为独立 capability 注册」的理由（需要额外触发参数、与 `TieredCompaction` 双重触发）在 2.81.0 已不成立：重置策略不再持有触发参数，阈值 scoped 到该实例、且主回合栈不再挂 `TieredCompaction`。§1–§7 的产品结论（自动零模型、手动一次在上下文调用、叶不启用重置）保持不变。
 
+## 窄修订：恢复三级零模型阶梯（2026-12-28，升级 2.84.0 计划 LIVE-05a）
+
+2.81.0 时期把主回合自动压缩收敛为「阈值直接绑定 `ResetCompaction`」。实测后果是：一旦越过阈值即整段清空对话，`ClearToolResults` / `SlidingWindowCompaction` 两级更便宜的回收手段不再参与，prompt cache 与近轮原文同时丢失。这与本 ADR §3「重置只作为最后一级 tier」的结论相悖，故恢复三级阶梯：
+
+1. `CompactionThreshold(tokens=target_tokens, capability=<tiered>, fallback=False)`：阈值绑定整条阶梯，不挂摘要模型层；
+2. `ManualInContextCompaction`（本项目适配器）：仍仅 `manual` 放行，先于阶梯被询问（会话自身模型 + 热缓存前缀）；
+3. `TieredCompaction([ClearToolResults(), SlidingWindowCompaction(receipts=True), ResetCompaction(work_log, keep_messages=2)], target_tokens=...)` 注册为单一自动压缩能力：按 cheap → expensive 逐级重测 token，重置只在两级仍超目标时执行。
+
+`ResetCompaction` 回到「不单独注册、只作 tier」的形态（其 `before_run` 的日志一致性校验因此不参与主回合启动路径，公告仍指向同一个已注册 `WorkLog`）。2.84.0 / harness 1.0.0 起同层再追加 `min_clear_fraction` 门槛（见计划 OPT-01），结论不变。§1–§7 的产品结论（自动零模型、手动一次在上下文调用、叶不启用重置）保持不变。
+
 ## 后果（Consequences）
 
 - 主回合在极端上下文压力下可以「清空 + 指回日志」，减少因滑窗裁剪导致的重复工具调用与信息丢失。

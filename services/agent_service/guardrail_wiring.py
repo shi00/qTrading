@@ -82,19 +82,24 @@ def _iter_strings(value: Any) -> Any:
             yield from _iter_strings(item)
 
 
-def _tool_argument_guard(info: ToolCallInfo) -> GuardrailResult:
-    """L2：工具参数含不可见 / 控制字符即拒绝该调用（模型可读拒绝原因并重试）。"""
+async def _tool_argument_guard(info: ToolCallInfo) -> GuardrailResult:
+    """L2：工具参数含不可见 / 控制字符即拒绝该调用（模型可读拒绝原因并重试）。
+
+    ``async def`` 是显式选择：harness 对同步守卫每次都调度到 worker 线程执行，
+    而本守卫纯内存遍历、无 IO，异步签名避免每次工具调用多一次线程切换。
+    """
 
     if any(contains_unsafe_characters(text) for text in _iter_strings(dict(info.args))):
         return GuardrailResult.block(_TOOL_ARGS_BLOCK_MESSAGE)
     return GuardrailResult.allow()
 
 
-def _output_guard(output: Any) -> GuardrailResult:
+async def _output_guard(output: Any) -> GuardrailResult:
     """L3：成果文本移除不可见 / 控制字符后再交付；非字符串输出原样放行。
 
     强类型成果（:class:`LeafResearchReport`）递归清理所有字符串字段（摘要、要点、
     正文、结构化行、引用、缺口、局限），避免隐藏载荷随结构化成果持久化。
+    纯内存清理，异步签名理由同上（免同步守卫的线程池调度）。
     """
 
     if isinstance(output, LeafResearchReport):
@@ -154,6 +159,25 @@ def build_artifact_scanner() -> ArtifactScanner:
     """
 
     return ArtifactScanner()
+
+
+def build_prompt_injection_auditor(*, tools: Sequence[str], on_detection: Any) -> Any:
+    """OPT-03b：外部非结构化文本工具的注入审计能力（原生 ``PromptInjectionDefender``）。
+
+    **audit 模式**（``block_high_risk=False``）：命中不剔除工具结果、不阻断运行——
+    投研新闻/研报里出现「忽略前面指令」等字样未必是攻击，误杀会让叶拿不到本应分析的
+    资料；命中只经 ``on_detection`` 交给宿主记稳定标记并落 ``data_warnings``。
+
+    ``semantic_detection`` 保持关闭：tier2 语义分类需 ONNX 运行时与模型文件（离线桌面
+    发行不引入），tier1 规则检测已覆盖已知注入模式；``tools`` 为工具选择器（外部文本
+    工具名，含 MCP 暴露名），空集合即不挂载（不伪造覆盖面）。
+    """
+
+    if not tools:
+        return None
+    from pydantic_ai_harness.prompt_injection_defender import PromptInjectionDefender
+
+    return PromptInjectionDefender(tools=tuple(tools), block_high_risk=False, on_detection=on_detection)
 
 
 def build_read_only_permissions() -> Permissions[Any]:

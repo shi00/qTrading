@@ -1000,6 +1000,8 @@
     "agent_research_clarification_option_fmt": "Option: {option}",
     "agent_research_clarification_next_turn": "Answer saved; it will be included with your next question",
     "agent_research_leaf_answer_incomplete": "Some questions are unanswered; choose an option or enter custom text",
+    "agent_failure_tool_retries_exceeded": "The model repeatedly sent invalid tool arguments or called unavailable tools. Check the tool arguments, or switch to a model with stronger tool-calling ability and retry.",
+    "agent_failure_output_retries_exceeded": "The result failed structure and citation checks after several retries. Add more complete source material, or switch to a model with stronger reasoning and retry.",
     "agent_research_leaf_custom_label": "Custom answer (exclusive with options)",
     "agent_research_answer_hint": "Type your answer",
     "agent_research_answer_label": "Answer",

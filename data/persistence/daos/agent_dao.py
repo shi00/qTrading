@@ -9262,7 +9262,10 @@ class AgentDao(BaseDao):
         Args:
             user_scope: 用户域（本实例的唯一检索边界）。
             query: 模型查询（空白拆词，最多 32 个去重词，任一词命中即算命中）。
-            session_id: 收窄到单个会话；未知或已清理会话返回空。
+            session_id: 收窄到单个会话；未知或已清理会话返回空。分支会话同时覆盖
+                其一层继承前缀（``branch_metadata.source_session_id`` 指向的源会话在截点
+                之前的行；多级分支的祖父前缀不展开，属既有缺口）。命中所属会话标记为行
+                实际所在会话（分支或未清理的源会话）；源会话已清理则只检索分支自身行。
             limit: 最多返回的命中数（≥1）。
             context_lines: 每处命中前后各取多少条公开消息（≥0）。
         """
@@ -9292,10 +9295,37 @@ class AgentDao(BaseDao):
         engine = self.engine
         assert isinstance(engine, AsyncEngine)
         async with engine.connect() as conn:
-            if session_id is not None and not await self._history_search_session_open(
-                conn, user_scope=user_scope, session_id=session_id
-            ):
-                return ()
+            inherited_session_id: str | None = None
+            inherited_before_seq: int | None = None
+            if session_id is not None:
+                session_row = (
+                    await conn.execute(
+                        sa.select(
+                            AgentSession.parent_session_id,
+                            AgentSession.branch_metadata,
+                            AgentSession.cleaned_at,
+                        ).where(
+                            AgentSession.user_scope == user_scope,
+                            AgentSession.session_id == session_id,
+                        )
+                    )
+                ).first()
+                if session_row is None or session_row.cleaned_at is not None:
+                    return ()
+                # 分支会话不复制正文（见 read_history_messages）：只按自身 session_id
+                # 检索会彻底漏掉继承前缀。源会话已清理时其正文随之删除、截点消息可能
+                # 不再存在，故不解析前缀（只检索分支自身行）——与相关 EXISTS 的
+                # 「已清理不可召回」一致，不把不可读的父历史伪装成可读（R21）。
+                if await self._history_search_source_open(
+                    conn, user_scope=user_scope, parent_session_id=session_row.parent_session_id
+                ):
+                    inherited_session_id, inherited_before_seq = await self._branch_history_prefix(
+                        conn,
+                        user_scope=user_scope,
+                        parent_session_id=session_row.parent_session_id,
+                        branch_metadata=session_row.branch_metadata,
+                        identity_str=identity_str,
+                    )
             hits_stmt = (
                 sa.select(AgentMessage.session_id, AgentMessage.session_seq)
                 .where(
@@ -9317,7 +9347,17 @@ class AgentDao(BaseDao):
             if session_id is not None:
                 # 必须真正收窄命中范围：仅做存在性前置校验会让全局超集挤掉目标
                 # 会话的命中，上层 run_id 二次过滤后表现为「该 run 无历史」（静默错）。
-                hits_stmt = hits_stmt.where(AgentMessage.session_id == session_id)
+                # 分支会话额外覆盖继承前缀（源会话截点之前的行）；上界为 1 表示空
+                # 空前缀，无需并入。
+                narrowed: list[sa.ColumnElement[bool]] = [AgentMessage.session_id == session_id]
+                if inherited_session_id is not None and inherited_before_seq is not None and inherited_before_seq > 1:
+                    narrowed.append(
+                        sa.and_(
+                            AgentMessage.session_id == inherited_session_id,
+                            AgentMessage.session_seq < inherited_before_seq,
+                        )
+                    )
+                hits_stmt = hits_stmt.where(sa.or_(*narrowed))
             hits = (await conn.execute(hits_stmt)).all()
             matches: list[HistoryMatchRow] = []
             covered: dict[str, set[int]] = {}
@@ -9334,6 +9374,7 @@ class AgentDao(BaseDao):
                     session_id=hit.session_id,
                     around_seq=hit_seq,
                     context_lines=context_lines,
+                    before_seq=inherited_before_seq if hit.session_id == inherited_session_id else None,
                 )
                 # 不跨命中重复消息：只保留尚未出现在先前窗口中的行。
                 fresh = [row for row in rows if int(row.session_seq) not in seen]
@@ -9354,14 +9395,18 @@ class AgentDao(BaseDao):
         return tuple(matches)
 
     @staticmethod
-    async def _history_search_session_open(conn: AsyncConnection, *, user_scope: str, session_id: str) -> bool:
-        """目标会话属于该用户域且未被清理（未知/已清理 → 不可召回，R21）。"""
+    async def _history_search_source_open(
+        conn: AsyncConnection, *, user_scope: str, parent_session_id: str | None
+    ) -> bool:
+        """分支的源会话是否仍可召回（非分支 / 未知 / 已清理 → ``False``）。"""
 
+        if parent_session_id is None:
+            return False
         row = (
             await conn.execute(
                 sa.select(AgentSession.cleaned_at).where(
                     AgentSession.user_scope == user_scope,
-                    AgentSession.session_id == session_id,
+                    AgentSession.session_id == parent_session_id,
                 )
             )
         ).first()
@@ -9387,8 +9432,18 @@ class AgentDao(BaseDao):
         session_id: str,
         around_seq: int,
         context_lines: int,
+        before_seq: int | None = None,
     ) -> list[Any]:
-        """读取命中点前后各 ``context_lines`` 条公开消息（含命中行，会话序号升序）。"""
+        """读取命中点前后各 ``context_lines`` 条公开消息（含命中行，会话序号升序）。
+
+        两个方向各自带 ``ORDER BY``/``LIMIT`` 后以单条 ``UNION ALL`` 合并（一次往返
+        取代两次串行查询）。**禁用** ``session_seq BETWEEN`` 范围：``agent_message``
+        还承载工具/决定/成果等非公开事件，公开消息的 ``session_seq`` 存在空洞，
+        范围扫描会静默少取上下文。
+
+        ``before_seq`` 为互斥上界（仅分支继承前缀使用），用于把窗口限制在源会话
+        截点之前。
+        """
 
         base = sa.select(
             AgentMessage.session_seq,
@@ -9402,21 +9457,32 @@ class AgentDao(BaseDao):
             AgentMessage.search_text.is_not(None),
             AgentMessage.role.in_(("user", "assistant")),
         )
-        before = (
+        if before_seq is not None:
+            base = base.where(AgentMessage.session_seq < before_seq)
+        before_window = (
+            base.where(AgentMessage.session_seq <= around_seq)
+            .order_by(AgentMessage.session_seq.desc())
+            .limit(context_lines + 1)
+            .subquery()
+        )
+        after_window = (
+            base.where(AgentMessage.session_seq > around_seq)
+            .order_by(AgentMessage.session_seq)
+            .limit(context_lines)
+            .subquery()
+        )
+        window = sa.union_all(before_window.select(), after_window.select()).subquery()
+        rows = (
             await conn.execute(
-                base.where(AgentMessage.session_seq <= around_seq)
-                .order_by(AgentMessage.session_seq.desc())
-                .limit(context_lines + 1)
+                sa.select(
+                    window.c.session_seq,
+                    window.c.role,
+                    window.c.search_text,
+                    window.c.occurred_at,
+                ).order_by(window.c.session_seq)
             )
         ).all()
-        after = (
-            await conn.execute(
-                base.where(AgentMessage.session_seq > around_seq)
-                .order_by(AgentMessage.session_seq)
-                .limit(context_lines)
-            )
-        ).all()
-        return [*reversed(before), *after]
+        return list(rows)
 
     async def get_session_read(self, query: SessionReadQuery, *, user_scope: str) -> SessionRead:
         """会话首读（§4.2 read_session + §9.13）：一致读取截点下的五要素组装。

@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import Literal
 
 # 静态数据枚举黑名单：prompt 中不应出现这些表头（Issue #41 去枚举）
 FORBIDDEN_STATIC_HEADERS: list[str] = [
@@ -385,6 +386,13 @@ DEEP_REVIEW_REFINE_INSTRUCTIONS = (
     "不得补零或凭推算补齐。需要补证时可用已注册工具再取数；若无新证据，保持原文事实"
     "与口径不变，只修正自检发现的问题，不要重写风格。"
 )
+
+# 历史会话召回的检索时机（2.84.0 ``ConversationSearch(search_when=...)``）。
+# 语义即「按需检索」：资料已完整、且不涉及过往结论时不调用检索；提到过往研究结论、
+# 历史估值假设、此前讨论过的标的或要求跨期对比时才检索。取值必须是原生
+# ``SearchWhen``（``'when_needed'`` / ``'always'``）——原生不接受自由文本提示，
+# 传自由文本在 ``__post_init__`` 直接 ``ValueError``，故此处只固化策略取值而非提示正文。
+CONVERSATION_SEARCH_WHEN_DEFAULT: Literal["when_needed", "always"] = "when_needed"
 
 
 def _clean_rules(text: str | None) -> str:
