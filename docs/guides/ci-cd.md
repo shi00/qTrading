@@ -172,10 +172,10 @@ python scripts/check_rust_coverage_ratchet.py --check --lcov lcov-artifact/lcov.
 
 ### Pre-commit Hooks
 
-本项目使用 pre-commit hooks，定义在 [`.pre-commit-config.yaml`](../../.pre-commit-config.yaml)，本地 `repo: local` 提供以下 20 个 hook（提交前必须全部通过）：
+本项目使用 pre-commit hooks，定义在 [`.pre-commit-config.yaml`](../../.pre-commit-config.yaml)，本地 `repo: local` 提供以下 21 个 hook（提交前必须全部通过）：
 
 - 代码质量：`ruff-check` · `ruff-format` · `type-ignore-reason` · `no-isolated-asyncio-testcase` · `no-temp-files`
-- 增量检查：`pyright-changed` · `weak-assertion-changed` · `e2e-anchor-check` · `theme-contrast-check` · `suppression-check` · `complexity-check` · `lint-imports`
+- 增量检查：`pyright-changed` · `weak-assertion-changed` · `e2e-anchor-check` · `e2e-timeout-check` · `theme-contrast-check` · `suppression-check` · `complexity-check` · `lint-imports`
 - 依赖与一致性：`pip-compile-core` · `pip-compile-dev` · `pip-compile-optional` · `pip-compile-docs` · `verify-versions` · `docs-consistency` · `redline-check` · `failure-injection-coverage`
 
 > hook 数量与名称以 `.pre-commit-config.yaml` 为唯一正本，本清单由 `check_precommit_hook_names()` 门禁守护名称级一致（配置新增/删除 hook 时须同步本枚举）。
@@ -197,6 +197,7 @@ python scripts/check_rust_coverage_ratchet.py --check --lcov lcov-artifact/lcov.
 | `scripts/check_no_temp_files.py` | 拦截编译/二进制/归档临时文件入库 | pre-commit `no-temp-files` | 阻断 |
 | `scripts/check_staged_weak_assertions.py` | staged 测试文件弱断言增量阻断 | pre-commit `weak-assertion-changed` | 阻断 |
 | `scripts/check_e2e_anchors.py` | E2E anchor ID 引用合法性 | pre-commit `e2e-anchor-check` | 阻断 |
+| `scripts/check_e2e_timeouts.py` | E2E 超时预算单一口径（禁止 `pytest.mark.timeout` / 裸数字 `timeout=`、每文件恰好一个 `timeout_e2e_*` 类别 marker、预算表与 `OVERRIDES` 自洽） | pre-commit `e2e-timeout-check` | 阻断 |
 | `scripts/check_theme_contrast.py` | WCAG 2.1 §1.4.3 对比度门禁 | pre-commit `theme-contrast-check` | 阻断 |
 | `scripts/run_pyright_changed.py` | staged `.py` 跑 pyright（error 阻断） | pre-commit `pyright-changed` | 阻断 |
 | `scripts/verify_versions.py` | 项目版本一致性校验（`--release-tag <tag>` 为发行流水线的 stdlib tag 数值门：严格 `vX.Y.Z` 且去 `v` 后等于产品正本） | pre-commit `verify-versions` + CI | 阻断 |

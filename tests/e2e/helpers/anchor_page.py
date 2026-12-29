@@ -26,7 +26,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from playwright.async_api import Locator, Page
 
 from tests.e2e.helpers.flet_page import FletPage
-from tests.e2e.timeouts import TIMEOUTS
+from tests.e2e.timeouts import TIMEOUTS, scale_timeout
 from ui.testing.e2e_ids import AnchorKind, Eid
 
 
@@ -143,7 +143,7 @@ class AnchorPage:
         )
 
     def _tm(self, ms: int) -> int:
-        return int(ms * self._tm_mult)
+        return scale_timeout(ms, self._tm_mult)
 
     # ----------------------------------------------------------------
     # identifier 精确路径: 单一选择器, 无 kind 分派 / 无启发式

@@ -32,7 +32,6 @@ from tests.e2e.timeouts import TIMEOUTS
 from ui.i18n import I18n
 
 pytestmark = [
-    pytest.mark.timeout(600),
     pytest.mark.timeout_e2e_real,
     pytest.mark.e2e,
     pytest.mark.embedded_real,

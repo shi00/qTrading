@@ -5,7 +5,7 @@ from tests.e2e.labels import strategy_desc_label
 from tests.e2e.pages import ScreenerPage
 from tests.e2e.timeouts import TIMEOUTS
 
-pytestmark = [pytest.mark.timeout(180), pytest.mark.e2e, pytest.mark.timeout_e2e_standard]
+pytestmark = [pytest.mark.e2e, pytest.mark.timeout_e2e_standard]
 
 
 async def test_screener_page_loads(e2e_page):

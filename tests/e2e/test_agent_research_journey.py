@@ -14,7 +14,7 @@ from core.i18n import I18n
 from tests.e2e.pages import HomePage, ResearchPanelPage, ScreenerPage
 from tests.e2e.timeouts import TIMEOUTS
 
-pytestmark = [pytest.mark.timeout(180), pytest.mark.e2e, pytest.mark.timeout_e2e_standard]
+pytestmark = [pytest.mark.e2e, pytest.mark.timeout_e2e_standard]
 
 _FIRST_QUESTION_TEXT = "分析新能源汽车行业的景气度与竞争格局"
 
