@@ -18,7 +18,7 @@ from tests.e2e.helpers.anchor_page import AnchorPage
 from tests.e2e.pages import App
 from ui.testing.e2e_ids import EIDS
 
-pytestmark = [pytest.mark.e2e, pytest.mark.visual]
+pytestmark = [pytest.mark.e2e, pytest.mark.visual, pytest.mark.timeout_e2e_standard]
 
 BASELINE_DIR = Path(__file__).parent / "baseline"
 ARTIFACT_DIR = Path(os.environ.get("E2E_ARTIFACT_DIR", "e2e-artifacts")) / "visual"

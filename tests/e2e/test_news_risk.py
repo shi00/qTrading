@@ -3,7 +3,7 @@ import pytest
 from tests.e2e.pages import NewsRiskPage
 from tests.e2e.timeouts import TIMEOUTS
 
-pytestmark = [pytest.mark.timeout(240), pytest.mark.e2e, pytest.mark.timeout_e2e_standard]
+pytestmark = [pytest.mark.e2e, pytest.mark.timeout_e2e_standard]
 
 
 async def test_news_risk_success_flow(news_risk_page_success):

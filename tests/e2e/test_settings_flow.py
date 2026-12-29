@@ -5,7 +5,7 @@ import pytest
 from ui.i18n import I18n
 from tests.e2e.pages import ModelManagementPage, SettingsPage
 
-pytestmark = [pytest.mark.timeout(180), pytest.mark.e2e, pytest.mark.timeout_e2e_standard]
+pytestmark = [pytest.mark.e2e, pytest.mark.timeout_e2e_standard]
 
 logger = logging.getLogger(__name__)
 

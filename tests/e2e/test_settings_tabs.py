@@ -12,7 +12,6 @@ from tests.e2e.pages import ModelManagementPage, SettingsPage
 from tests.e2e.timeouts import TIMEOUTS
 
 pytestmark = [
-    pytest.mark.timeout(180),
     pytest.mark.timeout_e2e_standard,
     pytest.mark.e2e,
     # E2E 设置面板测试共享 Flet 子进程 / DB / 配置文件，并行执行会互相干扰

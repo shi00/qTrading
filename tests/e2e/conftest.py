@@ -69,6 +69,7 @@ from tests.e2e.helpers.app_launcher import (
 )
 from tests.e2e.helpers.flet_page import FletPage
 from tests.e2e.helpers.seeding_probe import require_seeding_page_ready
+from tests.e2e.timeouts import CATEGORY_MARKERS, OVERRIDES, PER_TEST_BUDGET_MS, TIMEOUTS, scale_timeout
 from ui.testing.e2e_ids import EIDS
 
 from tests.conftest import _get_test_db_url
@@ -310,6 +311,69 @@ def _is_e2e_test_path(config: pytest.Config, path: Path | None) -> bool:
 # 避免 loop_scope 值在两处构造时漂移（Mark 为不可变值对象，跨 item 共享安全）
 _E2E_SESSION_LOOP_MARKER = pytest.mark.asyncio(loop_scope="session")
 
+# ``slow`` 用例的步骤超时倍率下限（与 _e2e_page_with_viewport 的放大口径一致）
+_E2E_SLOW_TIMEOUT_MULTIPLIER_FLOOR = 2.5
+
+
+def _e2e_category_kind(item: pytest.Item) -> str:
+    """取用例的 ``timeout_e2e_*`` 类别键；缺失或重复即收集期失败。
+
+    类别 marker 是整例预算的唯一入口（预算表见 ``tests/e2e/timeouts.py``）。
+    静默回退到某个默认类别会把「漏声明」变成不可见的口径漂移，故直接失败。
+    """
+    declared = [marker.name for marker in item.iter_markers() if marker.name in CATEGORY_MARKERS]
+    if len(declared) != 1:
+        raise pytest.UsageError(
+            f"{Path(str(item.path)).name} 必须且只能声明一个 timeout_e2e_* 类别 marker，"
+            f"实际声明 {len(declared)} 个（{sorted(set(declared))}）；"
+            "口径见 docs/guides/testing.md「E2E 超时预算（单一口径）」"
+        )
+    return CATEGORY_MARKERS[declared[0]]
+
+
+def _inject_per_test_timeout(item: pytest.Item) -> None:
+    """按「类别预算 / OVERRIDES → × 倍率」注入整例墙钟预算 ``pytest.mark.timeout``。
+
+    **为什么单一口径（run 52459384473 core-a 实证）**：用例内每一步等待都经
+    ``FletPage._tm()`` / ``AnchorPage._tm()`` 乘 ``E2E_TIMEOUT_MULTIPLIER``
+    （CI=2.0，``slow`` 用例 2.5），而 ``pytest.mark.timeout(...)`` 若是未缩放的
+    静态常量（60/180/600），两者口径不同即出现预算倒挂：单个
+    ``expect_visible(15000)`` 在 CI 实际等 30s，一个 60s 的 smoke 用例只要有一次
+    点击重试（``retry_until_triggered`` 3 次 × 步骤预算）就撞满 marker，被
+    pytest-timeout 的 thread 模式**硬杀**——不写 junit、不落 trace/截图、没有失败
+    断言，只剩裸 ``exit code 1``。实证：
+    ``test_screener_anchor_click_run_button_triggers_callback`` 在同一 commit
+    的前一次运行 call 仅 4.35s 通过，本次却在无任何日志的空转后被 60s marker 杀掉。
+
+    故整例预算不再由测试文件手写，而是与步骤预算共用同一张表和同一倍率：
+    整例预算始终等于「设计值 × CI 放缓系数」，任一慢步骤都还能在自己的（已缩放）
+    预算内给出**真实失败原因**（``AnchorPage.expect_visible`` 超时还会注入客户端
+    失步诊断）。
+
+    ``func_only=True``：pytest-timeout 默认（``func_only=False``）把**整个 runtest
+    协议**计入同一计时窗口，于是首个用例的 setup（session 级 ``seed_e2e_data`` 播种，
+    deadline 见 ``TIMEOUTS.SEEDING_DEADLINE_S``，实证耗时可达 294s）会吃掉 smoke 的
+    60~120s 预算并被硬杀——与上述失效模式同源。改后整例预算只约束**调用阶段**，
+    setup / teardown 各自受内部预算约束：播种 ``SEEDING_DEADLINE_S``、应用启动
+    ``APP_STARTUP_S``、页面打开 ``TIMEOUTS.PAGE_OPEN``、Playwright 隐式默认
+    ``TIMEOUTS.PW_DEFAULT``（均带诊断日志，失败可定位）。
+    """
+    file_name = Path(str(item.path)).name
+    kind = _e2e_category_kind(item)
+    override_ms = OVERRIDES.get(file_name)
+    base_ms = override_ms if override_ms is not None else PER_TEST_BUDGET_MS[kind]
+    multiplier = (
+        max(TIMEOUT_MULTIPLIER, _E2E_SLOW_TIMEOUT_MULTIPLIER_FLOOR)
+        if item.get_closest_marker("slow") is not None
+        else TIMEOUT_MULTIPLIER
+    )
+    # append=False：前置到 own_markers 首位，pytest-timeout 经
+    # item.get_closest_marker("timeout") 取值，首位即生效。marker 单位是秒。
+    item.add_marker(
+        pytest.mark.timeout(scale_timeout(base_ms, multiplier) / 1000, func_only=True),
+        append=False,
+    )
+
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
@@ -344,12 +408,15 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
 
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    """E2E 用例补齐 session loop scope marker，并执行 Windows E2E skipif 复验。
+    """E2E 用例补齐 session loop scope marker、放大 per-test 超时预算，并执行 Windows E2E skipif 复验。
 
     marker 虽已在 ``pytest_generate_tests`` 写入 definition（供 pytest-asyncio
     参数化 ``_asyncio_loop_factory``），但 pytest 9 的 ``Function`` item 由
     module collector 直接创建，definition 上的 marker 不会自动落到 item；
     item 的 ``_loop_scope`` 依赖自身 marker，故此处需再补一次。
+
+    per-test 超时预算按类别 marker 从 ``tests/e2e/timeouts.py`` 查表注入
+    （理由见 ``_inject_per_test_timeout``）。
 
     Windows E2E skipif 复验：当 ``--run-windows-skip`` 设置时，临时移除 8 个 Windows
     skipif 用例的 skipif markers，使其在 Windows runner 上实际运行以复验 Flet 0.86.2
@@ -370,6 +437,7 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         # 若任何插件在本 hook 之前访问它，function 会被固化进缓存并使本注入失效；
         # 引入收集早期访问 _loop_scope 的插件时必须重新评估此方案。
         item.add_marker(_E2E_SESSION_LOOP_MARKER, append=False)
+        _inject_per_test_timeout(item)
 
 
 @pytest.fixture(autouse=True, scope="session")
@@ -438,11 +506,11 @@ def _terminate(app: "AppServer") -> None:
     proc = app.proc
     proc.terminate()
     try:
-        proc.wait(timeout=10)
+        proc.wait(timeout=TIMEOUTS.PROC_TERMINATE_WAIT_S)
     except subprocess.TimeoutExpired:
         proc.kill()
         try:
-            proc.wait(timeout=5)
+            proc.wait(timeout=TIMEOUTS.PROC_KILL_WAIT_S)
         except subprocess.TimeoutExpired:
             logger.warning("[E2E] Flet app PID %s 未能在 kill 后回收", proc.pid)
 
@@ -520,7 +588,7 @@ def _spawn_app_session(
         },
         env_overrides=env_overrides,
         instance_label=pool_name,
-        startup_timeout_s=300.0,
+        startup_timeout_s=TIMEOUTS.APP_STARTUP_S,
     )
     return AppServer(proc, url, cfg_file, logs)
 
@@ -646,6 +714,21 @@ async def _setup_canvaskit_intercept(page) -> None:
     await page.route("**/*", intercept_external)
 
 
+async def _open_context(browser, *, viewport: tuple[int, int] | None = None):
+    """E2E ``BrowserContext`` 唯一创建入口：统一注入 Playwright 隐式默认超时。
+
+    ``BrowserContext.set_default_timeout`` 影响所有带 ``timeout`` 参数的方法，
+    包括用例从不显式传参的 ``bounding_box()`` / ``ElementHandle.click(force=True)``。
+    该默认值不随 ``E2E_TIMEOUT_MULTIPLIER`` 缩放（Playwright 内置 30s），与整例 /
+    步骤两层时钟不同源，故在此统一下发 ``scale_timeout(TIMEOUTS.PW_DEFAULT, ·)``，
+    保证三层预算同源（见 docs/guides/testing.md「E2E 超时预算（单一口径）」）。
+    """
+    kwargs = {} if viewport is None else {"viewport": {"width": viewport[0], "height": viewport[1]}}
+    context = await browser.new_context(**kwargs)
+    context.set_default_timeout(scale_timeout(TIMEOUTS.PW_DEFAULT, TIMEOUT_MULTIPLIER))
+    return context
+
+
 async def _make_page(
     browser,
     app: AppServer,
@@ -657,7 +740,7 @@ async def _make_page(
     app.assert_alive()
     logger.info("[E2E Page] creating new browser context for %s", request.node.name)
 
-    context = await browser.new_context(viewport={"width": viewport[0], "height": viewport[1]})
+    context = await _open_context(browser, viewport=viewport)
     await context.tracing.start(screenshots=True, snapshots=True)
     page = await context.new_page()
 
@@ -1236,7 +1319,7 @@ async def _trigger_sidecar_startup_via_browser(
     e2e_browser,
     embedded_url_file: Path,
     *,
-    timeout_s: float = 600.0,
+    timeout_s: float = TIMEOUTS.SEEDING_DEADLINE_S,
 ):
     """创建临时浏览器 page 连接 Flet app，触发 main(page)，等待 sidecar 启动 + 页面初始化完成。
 
@@ -1259,12 +1342,12 @@ async def _trigger_sidecar_startup_via_browser(
     timeout_s=600：PR #291 CI run 30197078577 在 300s timeout 时被取消（sidecar URL
     6s 出现，但 main(page) 后续流程：CacheManager.init_db → alembic upgrade head →
     TaskManager.init_db → UI 渲染在 294s 内未完成）。alembic upgrade head 首次迁移
-    需创建 15+ 张表，Windows CI runner 上磁盘 IO 慢导致超时。600s 与 pytest-timeout
-    一致，留余量。E2E 已按 4 组矩阵拆分（见 ci_cd.yml 的 e2e-tests-windows），单组实测
+    需创建 15+ 张表，Windows CI runner 上磁盘 IO 慢导致超时。600s 为播种等待上界
+    （整例预算由 tests/e2e/timeouts.py 的 real 类别按倍率注入），留余量。E2E 已按 4 组矩阵拆分（见 ci_cd.yml 的 e2e-tests-windows），单组实测
     wall clock ≤ 11 分钟。
     """
     logger.info("[E2E Seeding] triggering main(page) via temp browser page to start sidecar")
-    context = await e2e_browser.new_context()
+    context = await _open_context(e2e_browser)
     page = await context.new_page()
 
     # 捕获浏览器 console/error 日志：error/warning → INFO（CI 可见），log/debug → DEBUG
@@ -1283,7 +1366,11 @@ async def _trigger_sidecar_startup_via_browser(
         # 60s 超时后 Playwright 取消导航，中断 flutter_bootstrap.js 执行。
         # domcontentloaded 在 DOM 解析完成后立即返回，不等待网络空闲，
         # 让 Flutter Web 的异步脚本（flutter_bootstrap.js）继续执行。
-        await page.goto(flet_app.url, wait_until="domcontentloaded", timeout=60000)
+        await page.goto(
+            flet_app.url,
+            wait_until="domcontentloaded",
+            timeout=scale_timeout(TIMEOUTS.PAGE_GOTO, TIMEOUT_MULTIPLIER),
+        )
     except Exception as e:
         logger.warning("[E2E Seeding] goto %s failed (non-fatal): %s", flet_app.url, e)
 
@@ -1294,11 +1381,14 @@ async def _trigger_sidecar_startup_via_browser(
     # （PR #291 CI run 30349785480 卡死 554s 根因：DOM 诊断 fltSemanticsPlaceholder:True
     # 但 fltSemantic:False，main(page) 服务端已完成但浏览器端语义节点未初始化）。
     try:
-        await page.wait_for_selector("flutter-view, flt-glass-pane, flt-semantics-placeholder", timeout=45000)
+        await page.wait_for_selector(
+            "flutter-view, flt-glass-pane, flt-semantics-placeholder",
+            timeout=scale_timeout(TIMEOUTS.PAGE_OPEN, TIMEOUT_MULTIPLIER),
+        )
         ph = page.locator("flt-semantics-placeholder")
         if await ph.count() > 0:
             await ph.first.dispatch_event("click")
-            await page.wait_for_selector("flt-semantics", timeout=45000)
+            await page.wait_for_selector("flt-semantics", timeout=scale_timeout(TIMEOUTS.PAGE_OPEN, TIMEOUT_MULTIPLIER))
         logger.info("[E2E Seeding] Flutter Web semantics initialized")
     except Exception as e:
         logger.warning("[E2E Seeding] Flutter Web semantics init failed (non-fatal): %s", e)
@@ -1505,7 +1595,7 @@ async def seed_e2e_data(
         if not embedded_url_file.exists():
             logger.info("[E2E Seeding] embedded_url_file not found, triggering sidecar via browser")
             keep_alive_context = await _trigger_sidecar_startup_via_browser(
-                flet_app, e2e_browser, embedded_url_file, timeout_s=600.0
+                flet_app, e2e_browser, embedded_url_file, timeout_s=TIMEOUTS.SEEDING_DEADLINE_S
             )
         else:
             logger.info("[E2E Seeding] embedded_url_file already exists, sidecar auto-started")
@@ -1616,7 +1706,7 @@ async def warmup_flet_app_mut(e2e_browser, flet_app_mut: AppServer, embedded_url
     if not embedded_url_file_mut.exists():
         logger.info("[E2E Warmup] triggering main(page) via browser to warm up flet_app_mut")
         keep_alive_context = await _trigger_sidecar_startup_via_browser(
-            flet_app_mut, e2e_browser, embedded_url_file_mut, timeout_s=600.0
+            flet_app_mut, e2e_browser, embedded_url_file_mut, timeout_s=TIMEOUTS.SEEDING_DEADLINE_S
         )
     else:
         logger.info("[E2E Warmup] embedded_url_file_mut already exists, flet_app_mut auto-started")
@@ -1660,7 +1750,7 @@ def wizard_app(tmp_path_factory, real_sidecar_binary_e2e):
             "PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring",
         },
         instance_label="wizard",
-        startup_timeout_s=300.0,
+        startup_timeout_s=TIMEOUTS.APP_STARTUP_S,
     )
     app = AppServer(proc, url, cfg_file, logs)
     yield app
@@ -1738,7 +1828,7 @@ async def _e2e_page_with_viewport(
     """
     fp = await _make_page(e2e_browser, app, request, check_db_error=True, viewport=viewport)
     if request.node.get_closest_marker("slow"):
-        fp._timeout_multiplier = max(TIMEOUT_MULTIPLIER, 2.5)  # noqa: SLF001
+        fp._timeout_multiplier = max(TIMEOUT_MULTIPLIER, _E2E_SLOW_TIMEOUT_MULTIPLIER_FLOOR)  # noqa: SLF001
 
     # PR-4 Task 4.6: Fail-fast canary — probe EIDS.NAV.SCREENER (5s timeout).
     # If nav anchor 不渲染，说明 app anchor 基础设施损坏（Semantics/anchored 未生效），
@@ -1825,7 +1915,7 @@ async def _seed_app_database(app: AppServer, embedded_url_file: Path, e2e_browse
         if not embedded_url_file.exists():
             logger.info("[E2E Seeding] triggering sidecar via browser for scenario pool")
             keep_alive_context = await _trigger_sidecar_startup_via_browser(
-                app, e2e_browser, embedded_url_file, timeout_s=600.0
+                app, e2e_browser, embedded_url_file, timeout_s=TIMEOUTS.SEEDING_DEADLINE_S
             )
         if not embedded_url_file.exists():
             raise RuntimeError(f"embedded_url_file not found at {embedded_url_file}")
@@ -2016,7 +2106,7 @@ async def startup_research_app(e2e_browser, flet_app_research, embedded_url_file
         if not embedded_url_file_research.exists():
             logger.info("[E2E Seeding] triggering sidecar via browser for research pool")
             keep_alive_context = await _trigger_sidecar_startup_via_browser(
-                flet_app_research, e2e_browser, embedded_url_file_research, timeout_s=600.0
+                flet_app_research, e2e_browser, embedded_url_file_research, timeout_s=TIMEOUTS.SEEDING_DEADLINE_S
             )
     yield
     if keep_alive_context is not None:
@@ -2202,7 +2292,7 @@ def embedded_real_wizard_app(tmp_path_factory, mock_keyring, real_sidecar_binary
             "PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring",
         },
         instance_label="embedded-real-wizard",
-        startup_timeout_s=300.0,
+        startup_timeout_s=TIMEOUTS.APP_STARTUP_S,
     )
     app = AppServer(proc, url, cfg_file, logs)
     yield app
@@ -2249,7 +2339,7 @@ def embedded_real_flet_app(tmp_path_factory, mock_keyring, real_sidecar_binary_e
             "PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring",
         },
         instance_label="embedded-real",
-        startup_timeout_s=300.0,
+        startup_timeout_s=TIMEOUTS.APP_STARTUP_S,
     )
     app = AppServer(proc, url, cfg_file, logs)
     yield app
@@ -2265,7 +2355,7 @@ async def embedded_real_flet_page(e2e_browser, embedded_real_flet_app: AppServer
     """
     fp = await _make_page(e2e_browser, embedded_real_flet_app, request, check_db_error=True)
     if request.node.get_closest_marker("slow"):
-        fp._timeout_multiplier = max(TIMEOUT_MULTIPLIER, 2.5)  # noqa: SLF001
+        fp._timeout_multiplier = max(TIMEOUT_MULTIPLIER, _E2E_SLOW_TIMEOUT_MULTIPLIER_FLOOR)  # noqa: SLF001
     yield fp
     failed = any(
         getattr(request.node, f"rep_{when}", None) and getattr(request.node, f"rep_{when}").failed

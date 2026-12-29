@@ -97,6 +97,46 @@
 - **DB 隔离**: 集成测试默认使用 `test_astock_<run-id>_<worker>`（run-id 由 controller 生成并经 `TEST_DB_RUN_ID` 传给 xdist worker），该库为本次 run 独占，允许首次 clean slate 与会话结束清理；显式 `TEST_DB_NAME` 视为外部共享目标，默认只创建不删除，需 `TEST_DB_ALLOW_REBUILD=1` 才允许重建。CI 通过 service container 启动 PostgreSQL 16，模拟最低兼容外置环境；生产内置 sidecar 的精确版本以 `pyproject.toml` 的 `[tool.qtrading.sidecar].postgresql_version` 为准，通过 `TEST_DB_*` 环境变量配置。
 - **`embedded_real` 独占库重置**（真实 sidecar PG）：纯 `public` DAO / 业务状态用例用 `dao_embedded_pg` fixture（`url` 指向同一 sidecar 实例上的独占库 `test_embedded_dao[_<worker>]`），session 内只跑一次 `alembic upgrade head`，用例级重置调用 `tests/integration/_dao_reset.py` 的 `truncate_dao_tables()`（单条 `TRUNCATE ... RESTART IDENTITY CASCADE`）。**不要**在这些文件里再写 `DROP SCHEMA public CASCADE` + 全量迁移：那是 O(用例数) 的 DDL 成本（曾是 `ci-checks-embedded` 的主要瓶颈）。DBOS 多 schema / DDL 迁移专项与 sidecar 生命周期用例仍用 `real_embedded_pg`（默认库）并保留独立重建，两者物理隔离。
 
+### E2E 超时预算（单一口径）
+
+E2E 的墙钟预算由三层组成，任一层的数值都必须从同一来源派生，**测试文件里不得手写超时数值**：
+
+| 层 | 承载点 | 取值来源 | 缩放 |
+|---|---|---|---|
+| 整例预算（per-test marker） | `pytest.mark.timeout(..., func_only=True)`（由 `tests/e2e/conftest.py` 的 `pytest_collection_modifyitems` 注入） | `tests/e2e/timeouts.py::PER_TEST_BUDGET_MS[kind]`（含 `OVERRIDES`） | × `E2E_TIMEOUT_MULTIPLIER`（CI 与 `run_e2e_local.py` 均为 2.0；`slow` 用例取 `max(·, 2.5)`） |
+| 步骤预算 | `FletPage._tm()` / `AnchorPage._tm()` | `TIMEOUTS.*` | 同上 |
+| Playwright 隐式默认 | `BrowserContext.set_default_timeout()` | `TIMEOUTS.PW_DEFAULT`（30s，等于 Playwright 内置默认，保证本地不收紧） | 同上 |
+| setup / teardown | 播种 `SEEDING_DEADLINE_S`、应用启动 `APP_STARTUP_S`、页面打开 `TIMEOUTS.PAGE_OPEN` | 各自内部 deadline（带诊断日志） | **不占整例预算**（`func_only=True`） |
+
+> `func_only=True` 是必须项：pytest-timeout 默认把整个 runtest 协议（setup + call + teardown）计入同一计时窗口，于是 session 级播种（`SEEDING_DEADLINE_S`，实证耗时可达 294s）会吃掉首个 smoke 用例的 60~120s 预算并被硬杀——与本层要消除的失效模式同源。
+
+#### 类别 → 预算
+
+| 类别 marker | 基础预算 | 用途 |
+|---|---|---|
+| `timeout_e2e_smoke` | 60s | 冒烟（anchor / DOM 基础可用性） |
+| `timeout_e2e_standard` | 180s | 常规业务流程 |
+| `timeout_e2e_real` | 600s | 真实 sidecar + 真实内置 PG |
+
+`PER_TEST_BUDGET_MS` 的 `OVERRIDES` 只为**有实证缘由**的用例保留独立预算，缘由就地写在 `OVERRIDES` 注释里（当前：`test_r01_dialog_height.py`、`test_news_risk.py`）。新增 override 必须在 PR 中给出触发它的失败 run 编号；override **只能抬高**，低于其类别预算即被门禁拒收（防止 real 被静默降为 standard）；键为文件名，同名测试文件会被拒收。
+
+#### 不变量（评审判据）
+
+1. `tests/e2e/**` SHALL NOT 出现 `pytest.mark.timeout(...)`（别名导入如 `pt.mark.timeout` 同样禁止）；整例预算一律由 conftest 按类别 marker 注入——**唯一例外**是 `tests/e2e/conftest.py` 的注入实现本身。
+2. `tests/e2e/**` SHALL NOT 出现裸数字 `timeout=` / `timeout_s=` / `set_default_timeout(数字)`；Playwright 调用要么传 `self._tm(TIMEOUTS.X)`，要么留给 context 默认值，setup deadline 一律引 `TIMEOUTS.*`。helper 的 `timeout_ms=` 参数属步骤预算（由 `_tm` 缩放），取值优先用 `TIMEOUTS.*`（存量字面量不作为本条判据）。
+3. 每个 `tests/e2e/**/test_*.py` SHALL 恰好声明一个 `timeout_e2e_{smoke|standard|real}` 类别 marker。
+4. 整例预算 SHALL ≥ 该用例**调用阶段**最长串行等待链的上界：`Σ(每步基值 × 重试次数) + 取证/截图余量`。setup / teardown 不占整例预算（`func_only=True`），其上界由播种 deadline、应用启动 deadline、`PAGE_OPEN` 与隐式默认各自约束。超出即上调类别或登记 `OVERRIDES`，不得依赖 marker 硬杀兜底。
+
+#### 为什么必须单一口径（失效模式）
+
+`pytest-timeout --timeout-method=thread` 是**硬杀**：进程被终止后 junit、Playwright trace、失败截图全部不落盘，CI 只剩裸 `exit code 1`。当"步骤预算随倍率放大、整例预算没放大"时，用例会在每一步都还合法的前提下被 marker 杀掉——2026-12-29 run `52459384473` 的 `E2E Tests (Windows) (core-a)` 即为此例：`test_screener_anchor_click_run_button_triggers_callback` 空转 52s 后撞 60s marker，而同一 commit 的前一次运行该用例 call 仅 4.35s。三层同源后可保证"步骤合法 ⇒ 整例不会被提前杀"，失败将以真实断言/异常的形式出现并带诊断上下文。
+
+#### 门禁
+
+- `scripts/check_e2e_timeouts.py`（pre-commit `e2e-timeout-check`）：静态校验上述不变量 1–3，以及预算表自洽（`CATEGORY_MARKERS` 覆盖 `PER_TEST_BUDGET_MS`、类别 marker 已在 `pyproject.toml` 注册、`OVERRIDES` 键唯一对应真实测试文件、值为正整数毫秒且不低于其类别预算）。已知未覆盖：helper 的 `timeout_ms=` 参数、`**{"timeout": ...}` 与位置参数形式（Playwright 相关 API 均为关键字参数）。
+- `tests/unit/test_e2e_timeout_budget.py`：以**性质断言**守护预算表与注入契约（不断言具体数值快照，避免棘轮类基线被冻结），并验证门禁对违规样例确实报错。
+- 非用例预算的固定值（子进程退出等待、就绪探测单次 HTTP 超时、故意触发 `TimeoutError` 的 1ms 哨兵、播种 / 应用启动 deadline）同样集中在 `TIMEOUTS` 中并标注**不参与倍率缩放**，以免与预算倍率混淆。
+
 ### 覆盖率要求
 
 > [!NOTE]

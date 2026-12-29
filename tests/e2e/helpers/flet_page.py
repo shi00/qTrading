@@ -9,7 +9,7 @@ from typing import Any
 
 from playwright.async_api import Page, Playwright, Browser, BrowserContext
 
-from tests.e2e.timeouts import TIMEOUTS
+from tests.e2e.timeouts import TIMEOUTS, scale_timeout
 
 logger = logging.getLogger(__name__)
 
@@ -66,7 +66,7 @@ class FletPage:
         )
 
     def _tm(self, base_ms: int) -> int:
-        return int(base_ms * self._timeout_multiplier)
+        return scale_timeout(base_ms, self._timeout_multiplier)
 
     def bind_context(self, pw_tuple: tuple[Playwright, Browser, BrowserContext, Page, Any]) -> None:
         self._pw_context = pw_tuple
@@ -251,7 +251,7 @@ class FletPage:
 
                 # 寻找 aria-label 包含目标文本的节点
                 label_loc = self.page.locator(f'[aria-label*="{label}"]').first
-                await label_loc.wait_for(state="attached", timeout=3000)
+                await label_loc.wait_for(state="attached", timeout=self._tm(TIMEOUTS.FAST))
 
                 # Flet 的这种父节点通常有 pointer-events: none，但 force=True 会计算中心坐标并触发真正的鼠标点击
                 # 由于这是整个区域的父节点，点击中心极大概率落在 expand=True 的多行文本框内
@@ -591,7 +591,7 @@ class FletPage:
         #         这实际上意味着它已经实打实地等待了你传入的足额时间（比如 5000ms 或 15000ms）后依然失败。
         # Phase 9.1: 包装为明确 AssertionError，避免 "Timeout 1ms exceeded" 误导调试。
         try:
-            await loc_combined.wait_for(state="attached", timeout=1)
+            await loc_combined.wait_for(state="attached", timeout=TIMEOUTS.ERROR_SENTINEL_MS)
         except Exception as exc:
             raise AssertionError(
                 f"expect_text: 文本 '{text}' 在 {scaled}ms 内未出现"

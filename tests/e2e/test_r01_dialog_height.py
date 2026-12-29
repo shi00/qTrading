@@ -57,7 +57,7 @@ from tests.e2e.timeouts import TIMEOUTS
 from ui.i18n import I18n
 from ui.testing.e2e_ids import EIDS
 
-pytestmark = [pytest.mark.timeout(300), pytest.mark.e2e, pytest.mark.timeout_e2e_standard]
+pytestmark = [pytest.mark.e2e, pytest.mark.timeout_e2e_standard]
 
 # Windows DPI 缩放的布局等价视口：物理窗口 1024x640 受屏幕物理像素钳制后的逻辑视口。
 VIEWPORT_1024X640 = (1024, 640)

@@ -170,6 +170,13 @@ repos:
         files: ^(ui|tests)/.*\.py$|^scripts/check_e2e_anchors\.py$|^\.pre-commit-config\.yaml$
         pass_filenames: false
 
+      - id: e2e-timeout-check
+        name: E2E timeout budget check
+        entry: python scripts/check_e2e_timeouts.py
+        language: system
+        files: ^tests/e2e/.*\.py$|^scripts/check_e2e_timeouts\.py$|^pyproject\.toml$|^\.pre-commit-config\.yaml$
+        pass_filenames: false
+
       - id: theme-contrast-check
         name: WCAG theme contrast check
         entry: python scripts/check_theme_contrast.py

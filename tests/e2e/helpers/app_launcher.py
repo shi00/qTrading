@@ -16,6 +16,8 @@ from pathlib import Path
 
 import httpx
 
+from tests.e2e.timeouts import TIMEOUTS
+
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 APP_STDOUT_AGGREGATE_NAME = "e2e-flet-app.log"
 RUN_LOG_DIR_NAME = "e2e"
@@ -173,7 +175,7 @@ def wait_until_ready(
                 f"before becoming ready at {url}. Log tail:\n{log_tail}"
             )
         try:
-            r = httpx.get(url, timeout=3.0)
+            r = httpx.get(url, timeout=TIMEOUTS.HTTP_PROBE_S)
             if r.status_code == 200:
                 print(f"[E2E DIAG] wait_until_ready: HTTP 200 after {probe_count} probes", flush=True)
                 return
