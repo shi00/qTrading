@@ -11,8 +11,6 @@ job 集合不变；resolve 失败会让 build-windows 因 needs 未成功而跳�
 """
 
 from __future__ import annotations
-
-import re
 from pathlib import Path
 from typing import Any
 
@@ -280,18 +278,34 @@ def test_metadata_artifact_uploaded_even_on_failure(build_job: dict[str, Any]) -
     assert "cf430e030ddbb5b0abf93d22962f4752f3646cd9" in step["uses"], "upload-artifact 未按仓库约定 pin"
 
 
-def test_upgrade_smoke_runs_rollback_leg(build_job: dict[str, Any]) -> None:
-    """G4-205：CI 调用升级 smoke 时必须开启回滚腿（候选包 → 旧恢复包）。"""
+def test_upgrade_smoke_runs_same_package_overwrite_install(build_job: dict[str, Any]) -> None:
+    """覆盖安装冒烟：CI 只传候选包路径，脚本以同一候选包覆盖安装并校验数据保留。
+
+    项目尚未正式发布，迁移链已重构为单一基线（D02-11），历史迁移脚本不再随包分发；
+    以「最近一个已发布版本」作升级基线只会撞上 orphan fail-closed，故 CI 不得再解析发布基线。
+    """
     script = _step(build_job, SMOKE_STEP)["run"]
 
-    assert '"-VerifyRollback"' in script, "CI 未开启回滚腿"
+    assert 'Invoke-InstallerSmoke "scripts/installer_smoke_upgrade.ps1"' in script, "CI 未执行升级冒烟"
+    assert "-OldVersion" not in script and "-VerifyRollback" not in script, "CI 仍在传历史发布基线参数"
 
-    upgrade_script = UPGRADE_SMOKE_SCRIPT.read_text(encoding="utf-8")
-    assert "[switch]$VerifyRollback" in upgrade_script, "升级脚本缺少 -VerifyRollback 开关"
-    assert "if ($VerifyRollback)" in upgrade_script, "回滚腿未按开关门控"
-    assert "Get-InstalledAppInfo" in upgrade_script, "回滚后未读取已安装版本"
-    assert "$restoredVersionNormalized -eq $OldVersion" in upgrade_script, "未断言回滚到基线版本"
-    assert "Synthetic sentinel survived rollback unchanged" in upgrade_script, "回滚后未校验业务数据保留"
+    # 旧版升级腿为可选：解析到「合一之后」的正式发布版本时传 -BaselineInstallerPath，
+    # 否则只跑覆盖安装 + 基线增量升级。
+    assert '"-BaselineInstallerPath"' in script, "CI 未把正式发布版本作为可选升级基线"
+    # 合一前的版本没有 0055 基线，新版不再兼容；用它作基线只会 orphan fail-closed。
+    assert "alembic/versions/0055_initial_schema_baseline.py?ref=" in script, (
+        "CI 未校验基线版本是否已含当前迁移基线（会误选迁移合一前的版本）"
+    )
+    # 同 tag 重跑/分支 dispatch 时不得「自己升自己」（否则退化成腿 A，验证不到跨版本升级）。
+    assert "$currentRef" in script and "$_ -ne $currentRef" in script, "CI 未排除当前 ref 作为升级基线"
+    # 基线安装包必须按矩阵变体精确下载（单个 Release 含多个 embedded 资产）。
+    assert '--pattern "AStockScreener-Setup-${{ matrix.variant }}.exe"' in script
+    assert '@("-BaselineInstallerPath", $baselineInstaller)' in script, "CI 未把基线安装包传给升级冒烟"
+
+    upgrade_script = UPGRADE_SMOKE_SCRIPT.read_text(encoding="utf-8-sig")
+    assert "--- Leg A: same-version overwrite install ---" in upgrade_script, "缺少同版本覆盖安装腿"
+    assert "--- Leg B: incremental upgrade from current baseline ---" in upgrade_script, "缺少基线增量升级腿"
+    assert "Synthetic sentinel survived overwrite install unchanged" in upgrade_script, "覆盖安装后未校验业务数据保留"
 
 
 # build-windows 的 smoke 步骤以 Windows PowerShell 5.1（`powershell -File`）运行子脚本：
@@ -324,19 +338,3 @@ def test_smoke_scripts_wait_for_app_database_before_sentinel() -> None:
         assert text.index("Wait-AppDatabaseReady -Password") < text.index("$sentinelCreateSql ="), (
             f"{name} 在等业务库之前就写入了哨兵"
         )
-
-
-def test_upgrade_smoke_looks_up_uninstall_key_by_installer_appid() -> None:
-    """回滚腿读已安装版本必须按 AppId 键定位，不能依赖 DisplayName 文案。
-
-    run 42340112867 用 DisplayName 精确匹配 "AStockScreener" 取不到 Inno 卸载项，
-    导致回滚腿误报；Inno 的键名是固定的 <AppId>_is1，AppId 以 installer.iss 为正本。
-    """
-    iss_text = (PROJECT_ROOT / "installer.iss").read_text(encoding="utf-8")
-    match = re.search(r"^AppId=\{\{([0-9A-Fa-f-]{36})\}", iss_text, re.MULTILINE)
-    assert match is not None, "installer.iss 缺少 AppId={{GUID}} 定义"
-    expected_key = f'"{{{match.group(1)}}}_is1"'
-
-    script = (PROJECT_ROOT / "scripts" / "installer_smoke_upgrade.ps1").read_text(encoding="utf-8-sig")
-    assert expected_key in script, f"installer_smoke_upgrade.ps1 未使用 {expected_key} 定位卸载项"
-    assert 'DisplayName -eq "AStockScreener"' not in script, "回滚腿不应再按 DisplayName 精确匹配"

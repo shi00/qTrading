@@ -7,7 +7,8 @@ import asyncio
 import logging
 from typing import Any
 
-from playwright.async_api import Page, Playwright, Browser, BrowserContext
+import httpx
+from playwright.async_api import Page, Playwright, Browser, BrowserContext, TimeoutError as PlaywrightTimeoutError
 
 from tests.e2e.timeouts import TIMEOUTS, scale_timeout
 
@@ -78,7 +79,11 @@ class FletPage:
 
     async def open(self, url: str, timeout_ms: int = TIMEOUTS.PAGE_OPEN) -> None:
         scaled = self._tm(timeout_ms)
-        await self.page.goto(url, wait_until="domcontentloaded", timeout=scaled)
+        try:
+            await self.page.goto(url, wait_until="domcontentloaded", timeout=scaled)
+        except PlaywrightTimeoutError:
+            await self._diagnose_navigation_timeout(url)
+            raise
         await self.page.wait_for_selector("flutter-view, flt-glass-pane, flt-semantics-placeholder", timeout=scaled)
         ph = self.page.locator("flt-semantics-placeholder")
         if await ph.count() > 0:
@@ -90,6 +95,26 @@ class FletPage:
             if count >= 5:
                 break
             await self.page.wait_for_timeout(1000)
+
+    async def _diagnose_navigation_timeout(self, url: str) -> None:
+        """导航超时时补一次 HTTP 探测：区分「应用进程卡死」与「浏览器/CDP 侧卡死」。
+
+        CI 实证 core-a 卡死时应用日志完全静默、后续多个 page.goto 各超时 90s。若此处
+        探测仍能拿到响应，说明应用存活而是浏览器侧阻塞，两者修复方向完全不同。
+        """
+        try:
+            response = await asyncio.to_thread(httpx.get, url, timeout=TIMEOUTS.HTTP_PROBE_S)
+        except (httpx.HTTPError, OSError) as exc:
+            logger.error(
+                "[E2E DIAG] page.goto 超时且应用 HTTP 无响应（%s: %s）→ 应用进程事件循环疑似卡死",
+                type(exc).__name__,
+                exc,
+            )
+            return
+        logger.error(
+            "[E2E DIAG] page.goto 超时但应用 HTTP 仍响应（status=%s）→ 浏览器/CDP 侧卡死或网络栈阻塞",
+            response.status_code,
+        )
 
     async def _click_with_fallback(self, name: str, role: str, timeout_ms: int = TIMEOUTS.INTERACTION) -> None:
         scaled = self._tm(timeout_ms)

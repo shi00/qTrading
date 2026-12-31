@@ -84,3 +84,63 @@ def test_function_level_pydantic_ai_imports_are_packaged() -> None:
 def test_required_runtime_modules_are_packaged() -> None:
     hidden = _hidden_imports()
     assert not (REQUIRED_MODULES - hidden), f"ERR-03 必需运行时模块缺失: {sorted(REQUIRED_MODULES - hidden)}"
+
+
+#: 以「数据文件」形式打包、由运行期动态加载的项目脚本根目录。PyInstaller 的静态分析
+#: 不会跟踪这些文件里的 import：它们用到的模块必须显式写进 hiddenimports，否则冻结包内
+#: 缺模块、启动期迁移直接 ModuleNotFoundError（run 52895132730 实证：
+#: data.persistence.migration_lock 只被 alembic/env.py 引用，打包漏收）。
+ALEMBIC_SCRIPT_ROOT = PROJECT_ROOT / "alembic"
+FIRST_PARTY_ROOTS = ("app", "config", "core", "data", "services", "strategies", "ui", "utils")
+
+
+def _alembic_script_imports() -> dict[str, set[str]]:
+    """收集 alembic/ 下数据文件脚本对项目内模块的导入 → 出现文件。"""
+
+    found: dict[str, set[str]] = {}
+    for path in sorted(ALEMBIC_SCRIPT_ROOT.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            modules: list[str] = []
+            if isinstance(node, ast.Import):
+                modules = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                modules = [node.module]
+            for module in modules:
+                if module.split(".")[0] in FIRST_PARTY_ROOTS:
+                    found.setdefault(module, set()).add(str(path.relative_to(PROJECT_ROOT)))
+    return found
+
+
+def _statically_analysable_imports() -> set[str]:
+    """FIRST_PARTY_ROOTS 与 main.py 中的导入（PyInstaller 能自行发现的那部分）。"""
+
+    candidates = [PROJECT_ROOT / "main.py"]
+    for root in FIRST_PARTY_ROOTS:
+        directory = PROJECT_ROOT / root
+        if directory.is_dir():
+            candidates.extend(sorted(directory.rglob("*.py")))
+
+    found: set[str] = set()
+    for path in candidates:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                found.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                found.add(node.module)
+    return found
+
+
+def test_alembic_data_file_imports_are_packaged() -> None:
+    hidden = _hidden_imports()
+    statically_analysable = _statically_analysable_imports()
+    missing = {
+        module: sorted(files)
+        for module, files in _alembic_script_imports().items()
+        if module not in hidden and module not in statically_analysable
+    }
+    assert not missing, (
+        "alembic/ 以数据文件打包，其导入无法被 PyInstaller 静态分析发现，"
+        f"以下模块须登记于 AStockScreener.spec 的 hiddenimports: {missing}"
+    )
