@@ -310,10 +310,9 @@ class TestCheckSchemaStatus:
 class TestFreshDatabaseUpgrade:
     """全新库（无 alembic_version）→ head 的升级路径。
 
-    迁移合一（D02-11）删除 0001…0054 后当前链只剩初始基线 0055，因此「中间 revision
-    → head」只能由合一前旧链（alembic/legacy_versions）构造，见
-    TestPreSquashLegacyUpgrade；不在任何一条链上的陌生 revision 仍由
-    ``OrphanedRevisionError`` fail-closed（见 test_migration_orphan_revision_fail_closed）。
+    迁移合一（D02-11）删除 0001…0054 后单链只剩初始基线 0055，不再存在可构造的
+    「旧 revision → head」中间态；旧库 cursor 由 ``OrphanedRevisionError`` fail-closed
+    拒绝（见 test_migration_orphan_revision_fail_closed）。
     """
 
     @pytest_asyncio.fixture(loop_scope="function")
@@ -730,46 +729,3 @@ class TestOrphanedRevisionHeal:
 
         current_rev = await DatabaseMigrator._get_current_revision(orphaned_test_engine)
         assert current_rev == head_rev
-
-
-class TestPreSquashLegacyUpgrade:
-    """D02-11 迁移合一前的旧库（如 v0.11.7, rev=0045）升级到 head。
-
-    合一后当前链只剩基线 0055（= 0001…0055 顺序执行后的净 DDL），旧库 cursor 不在其中；
-    若按陌生 revision 直接 fail-closed，所有已发布版本的存量用户升级都会停在 INIT_FAILED。
-    DatabaseMigrator 因此先把旧库沿 alembic/legacy_versions（合一前的原始 55 个脚本）
-    推到基线，再切回当前链升级到 head。
-    """
-
-    @pytest.mark.asyncio
-    async def test_pre_squash_database_reaches_head_after_upgrade(self, pg_params):
-        async_engine, db_name, sync_url, sync_engine = await _migrated_db_fixture(
-            pg_params, "migrator_legacy", target_revision=None
-        )
-        try:
-            # 1. 用合一前旧链把库推到 0045（等价于已发布版本 v0.11.7 的用户库）
-            legacy_cfg = DatabaseMigrator._get_legacy_alembic_config()
-            legacy_cfg.attributes["database_url"] = sync_url
-            legacy_cfg.attributes["configure_logger"] = False
-            await asyncio.to_thread(command.upgrade, legacy_cfg, "0045")
-
-            async with async_engine.connect() as conn:
-                recorded = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
-                assert recorded == "0045"
-                # 0054 才建的表此刻必须不存在：证明该库确实落后于合一基线
-                assert (
-                    await conn.execute(text("SELECT to_regclass('public.step_persistence_conv_records')"))
-                ).scalar_one() is None
-
-            # 2. 新版启动期迁移：旧链推到基线 → 当前链到 head
-            await DatabaseMigrator.init_db(async_engine, auto_migrate=True)
-
-            async with async_engine.connect() as conn:
-                head_rev = await DatabaseMigrator._get_head_revision()
-                recorded = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
-                assert recorded == head_rev
-                assert (
-                    await conn.execute(text("SELECT to_regclass('public.step_persistence_conv_records')"))
-                ).scalar_one() is not None
-        finally:
-            await _cleanup_migrated_db(pg_params, async_engine, sync_engine, db_name)

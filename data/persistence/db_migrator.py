@@ -45,11 +45,6 @@ _RELATION_NOT_FOUND_KEYWORDS = ("does not exist", "not found", "no such")
 # 异常消息中展示的已知 revision 数量上限，避免超长迁移链把消息撑爆。
 _MAX_KNOWN_REVISIONS_IN_MESSAGE = 10
 
-# D02-11 迁移合一的遗留兼容：合一前的 0001…0055 迁移链原样保留在
-# alembic/legacy_versions/versions/，只服务「已发布版本（如 v0.11.7, rev=0045）的旧库」，
-# 让其走到合一基线（schema 等价）后再切回当前链升级到 head。
-_LEGACY_CHAIN_DIRNAME = "legacy_versions"
-
 
 def _summarize_revisions(revisions: typing.Iterable[str]) -> str:
     """Return a bounded, sorted summary of known revisions for error messages."""
@@ -140,66 +135,6 @@ class DatabaseMigrator:
         return cfg
 
     @classmethod
-    def _get_legacy_alembic_config(cls) -> Config:
-        """合一前旧链（alembic/legacy_versions）的 Alembic 配置。
-
-        旧链只用于 upgrade，不参与 autogenerate / `alembic check`，因此不读 alembic.ini，
-        仅指定 script_location；URL 经 attributes 传入（与主链一致，避开 ConfigParser
-        对 URL 编码字符的插值问题）。
-        """
-        import config
-
-        project_root = os.path.normpath(config.RESOURCE_ROOT)
-        cfg = Config()
-        cfg.set_main_option("script_location", os.path.join(project_root, "alembic", _LEGACY_CHAIN_DIRNAME))
-        return cfg
-
-    @classmethod
-    def _walk_revisions(cls, cfg: Config) -> tuple[set[str], str]:
-        """返回某条链的 (全部 revision 集合, 当前 head)。"""
-        script_dir = ScriptDirectory.from_config(cfg)
-        revisions = {rev.revision for rev in script_dir.walk_revisions()}
-        return revisions, (script_dir.get_current_head() or "")
-
-    @classmethod
-    def _get_baseline_revision(cls) -> str:
-        """当前链的基线 revision（down_revision 为 None 的唯一根）。"""
-        script_dir = ScriptDirectory.from_config(cls._get_alembic_config())
-        roots = [rev.revision for rev in script_dir.walk_revisions() if rev.down_revision is None]
-        if len(roots) != 1:
-            raise RuntimeError(
-                "当前迁移链必须只有一个基线 revision（down_revision=None），"
-                f"实际为 {sorted(roots)}；旧库升级目标无法确定。"
-            )
-        return roots[0]
-
-    @classmethod
-    def _resolve_legacy_upgrade_target(cls, current_rev: str) -> str | None:
-        """判断 current_rev 是否属于合一前旧链，返回应到达的基线 revision。
-
-        None 表示当前链自己能解释该 revision（继续走既有流程）。返回基线需三条同时成立，
-        任一不成立都交回既有 fail-closed 路径（不猜测、不放行）：
-          1. current_rev 不在当前链脚本集中；
-          2. current_rev 在旧链脚本集中；
-          3. 旧链 head 与当前链基线是同一 revision——否则旧链推到的 schema 与基线不等价，
-             继续升级会得到「自称在基线、实际缺表」的库。
-        """
-        known_current, _ = cls._walk_revisions(cls._get_alembic_config())
-        if current_rev in known_current:
-            return None
-        known_legacy, legacy_head = cls._walk_revisions(cls._get_legacy_alembic_config())
-        if current_rev not in known_legacy:
-            return None
-        baseline_rev = cls._get_baseline_revision()
-        if legacy_head != baseline_rev:
-            raise RuntimeError(
-                "旧链 head 与当前链基线不一致，拒绝沿旧链升级："
-                f"legacy_head={legacy_head or '<none>'}，baseline={baseline_rev}。"
-                "旧链必须正好停在基线 revision 上（其净 DDL 是基线的来源）。"
-            )
-        return baseline_rev
-
-    @classmethod
     def _should_auto_migrate(cls) -> bool:
         """Check if automatic migration should be performed.
 
@@ -240,26 +175,6 @@ class DatabaseMigrator:
             await cls._run_alembic_upgrade(engine)
             logger.info("[DatabaseMigrator] Alembic upgrade completed for fresh database.")
             return
-
-        # D02-11 迁移合一前的旧库（如 v0.11.7, rev=0045）不在当前脚本集中：先沿旧链
-        # 走到当前链基线（schema 等价，见 0055_initial_schema_baseline.py 的生成依据），
-        # 再走下面的既有流程升级到 head。其余未知 revision 仍由
-        # _assert_no_orphaned_revision fail-closed，不做任何 stamp 推测。
-        legacy_target = cls._resolve_legacy_upgrade_target(current_rev)
-        if legacy_target is not None:
-            if not auto_migrate:
-                head_rev = await cls._get_head_revision()
-                logger.warning(
-                    "[DatabaseMigrator] Pre-squash database (rev=%s) needs the legacy chain to %s, "
-                    "but AUTO_MIGRATE is disabled.",
-                    current_rev,
-                    legacy_target,
-                )
-                raise DatabaseMigrationNeeded(current_rev, head_rev)
-            await cls._run_legacy_chain_upgrade(engine, legacy_target)
-            current_rev = await cls._get_current_revision(engine)
-            if current_rev is None:
-                raise RuntimeError("旧链升级后读不到 alembic_version（schema 状态无法核验），已拒绝继续升级。")
 
         # Fail closed before any head comparison: a recorded revision absent
         # from alembic/versions/ cannot be repaired by stamping, and this must
@@ -473,58 +388,6 @@ class DatabaseMigrator:
                 f"Partial migration may have occurred."
             )
         logger.info("[DatabaseMigrator] Database schema updated. Current revision: %s", new_rev)
-
-    @classmethod
-    @log_async_operation(threshold_ms=PerfThreshold.GLOBAL_INIT)
-    async def _run_legacy_chain_upgrade(cls, engine: typing.Any, expected_target: str) -> None:
-        """把合一前的旧库沿旧链推进到当前链的基线 revision。
-
-        旧链是 D02-11 合一前的 0001…0055 原始脚本（alembic/legacy_versions），
-        其跑完的结果正是当前基线 0055 的净 DDL，故走到基线后即可切回当前链升级。
-        Postcondition（fail-closed）：升级后 alembic_version 必须停在 expected_target，
-        否则 schema 状态无法核验，抛 RuntimeError 而不得让调用方继续升级。
-        """
-        sync_database_url = cls._get_sync_database_url(engine)
-        logger.info(
-            "[DatabaseMigrator] Pre-squash database detected; upgrading along the legacy chain to %s...",
-            expected_target,
-        )
-
-        def run_upgrade() -> None:
-            cfg = cls._get_legacy_alembic_config()
-            cfg.attributes["database_url"] = sync_database_url
-            cfg.attributes["configure_logger"] = False
-            with cls._alembic_lock:
-                command.upgrade(cfg, expected_target)
-
-        try:
-            await ThreadPoolManager().run_async(TaskType.IO, run_upgrade)
-        except asyncio.CancelledError:
-            # R2：与主链一致——取消只取消等待，IO 线程里的 upgrade 可能仍在跑，
-            # 故不释放 _alembic_lock、不声称 schema 已核验，由下一次 init_db 重新对齐。
-            logger.warning(
-                "[DatabaseMigrator] Legacy-chain upgrade cancelled; it may still be running in the IO "
-                "worker thread. Schema state stays unverified for this process."
-            )
-            raise
-        except Exception as e:
-            log_classified(
-                logger,
-                e,
-                "db",
-                "[DatabaseMigrator] Legacy-chain upgrade failed (%s): %s",
-                exc_info=True,
-            )
-            raise
-
-        new_rev = await cls._get_current_revision(engine)
-        if new_rev != expected_target:
-            raise RuntimeError(
-                "旧链升级结束但 alembic_version 未停在基线 revision："
-                f"current={new_rev or '<none>'}，expected={expected_target}。"
-                "schema 状态无法核验，已拒绝继续按当前链升级。"
-            )
-        logger.info("[DatabaseMigrator] Legacy-chain upgrade completed (rev=%s).", new_rev)
 
     @classmethod
     @log_async_operation(threshold_ms=PerfThreshold.DB_SINGLE_QUERY)

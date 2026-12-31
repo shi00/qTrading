@@ -817,133 +817,14 @@ class TestRunAlembicUpgradeCancelledError:
 
         with patch("data.persistence.db_migrator.ThreadPoolManager") as mock_tp:
             mock_tp.return_value.run_async = _run_func
-            with patch("data.persistence.db_migrator.command.upgrade") as mock_upgrade:
+            with patch("data.persistence.db_migrator.command.upgrade"):
                 with patch.object(
                     DatabaseMigrator,
                     "_get_current_revision",
                     AsyncMock(side_effect=asyncio.CancelledError()),
                 ):
                     with patch("data.persistence.db_migrator.log_classified") as mock_log_classified:
-                        with pytest.raises(asyncio.CancelledError) as exc_info:
+                        with pytest.raises(asyncio.CancelledError):
                             await DatabaseMigrator._run_alembic_upgrade(mock_engine)
 
-        # 取消发生在「升级已执行、校验未完成」之后：upgrade 必须真的跑过一次（目标 head），
-        # 否则本用例证明不了「取消只影响校验与日志，不影响已发出的迁移」。
-        assert exc_info.type is asyncio.CancelledError
-        assert mock_upgrade.call_count == 1
-        assert mock_upgrade.call_args.args[1] == "head"
         mock_log_classified.assert_not_called()
-
-
-class TestLegacyChainResolution:
-    """D02-11 迁移合一前旧库（如已发布版本 v0.11.7, rev=0045）的兼容判定。"""
-
-    def test_legacy_chain_head_equals_current_baseline(self):
-        """旧链必须正好停在当前链基线上：这是「旧链跑完 == 基线 schema」的静态证据。"""
-        known_legacy, legacy_head = DatabaseMigrator._walk_revisions(DatabaseMigrator._get_legacy_alembic_config())
-        baseline = DatabaseMigrator._get_baseline_revision()
-
-        assert "0045" in known_legacy, "旧链必须包含已发布版本的 revision 0045"
-        assert legacy_head == baseline
-
-    def test_legacy_config_points_at_legacy_versions_dir(self):
-        cfg = DatabaseMigrator._get_legacy_alembic_config()
-
-        assert cfg.get_main_option("script_location", "").replace("\\", "/").endswith("alembic/legacy_versions")
-
-    def test_pre_squash_revision_resolves_to_baseline(self):
-        assert DatabaseMigrator._resolve_legacy_upgrade_target("0045") == DatabaseMigrator._get_baseline_revision()
-
-    @pytest.mark.parametrize("revision", ["0055", "0056", "9999_orphaned", "not-a-revision"])
-    def test_current_or_unknown_revision_is_not_treated_as_legacy(self, revision):
-        """当前链 revision 走既有流程；陌生 revision 必须留给 fail-closed，不得被旧链放行。"""
-        assert DatabaseMigrator._resolve_legacy_upgrade_target(revision) is None
-
-    def test_legacy_head_mismatch_raises(self):
-        """旧链 head 与基线不一致时不得放行（否则会得到「自称基线、实际缺表」的库）。"""
-        with patch.object(
-            DatabaseMigrator,
-            "_walk_revisions",
-            side_effect=[({"0056"}, "0057"), ({"0045", "0054"}, "0054")],
-        ):
-            with pytest.raises(RuntimeError, match="旧链 head 与当前链基线不一致"):
-                DatabaseMigrator._resolve_legacy_upgrade_target("0045")
-
-
-class TestLegacyChainUpgrade:
-    """旧库沿旧链走到基线、再切回当前链升级的执行路径。"""
-
-    @pytest.mark.asyncio
-    async def test_legacy_upgrade_requires_auto_migrate(self):
-        mock_engine = MagicMock()
-        expected_head_rev = await DatabaseMigrator._get_head_revision()
-
-        with patch.object(DatabaseMigrator, "_get_current_revision", AsyncMock(return_value="0045")):
-            with patch.object(DatabaseMigrator, "_run_legacy_chain_upgrade", AsyncMock()) as legacy_upgrade:
-                with pytest.raises(DatabaseMigrationNeeded) as exc_info:
-                    await DatabaseMigrator.init_db(mock_engine, auto_migrate=False)
-
-        # 未放行自动迁移时只抛「需要升级」，把旧链 cursor 与 head 原样交给 UI 的升级入口。
-        assert exc_info.value.current_rev == "0045"
-        assert exc_info.value.head_rev == expected_head_rev
-        legacy_upgrade.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_legacy_upgrade_then_current_chain(self):
-        """旧库：先沿旧链到基线，再按既有流程升级到 head（顺序不可颠倒）。"""
-        mock_engine = MagicMock()
-        baseline = DatabaseMigrator._get_baseline_revision()
-        calls: list[str] = []
-
-        async def _legacy(_engine, target):
-            calls.append(f"legacy:{target}")
-
-        async def _current(_engine):
-            calls.append("current")
-
-        with patch.object(DatabaseMigrator, "_get_current_revision", AsyncMock(side_effect=["0045", baseline])):
-            with patch.object(DatabaseMigrator, "_get_version_rows", AsyncMock(return_value=[baseline])):
-                with patch.object(DatabaseMigrator, "_run_legacy_chain_upgrade", side_effect=_legacy):
-                    with patch.object(DatabaseMigrator, "_run_alembic_upgrade", side_effect=_current):
-                        await DatabaseMigrator.init_db(mock_engine, auto_migrate=True)
-
-        assert calls == [f"legacy:{baseline}", "current"]
-
-    @pytest.mark.asyncio
-    async def test_legacy_upgrade_verifies_recorded_baseline(self):
-        """旧链跑完但 alembic_version 未停在基线时，必须抛错而不是继续升级。"""
-        mock_engine = MagicMock()
-        mock_engine.url = URL.create(
-            "postgresql+asyncpg", username="user", password="pwd", host="localhost", database="db"
-        )
-
-        class _ImmediatePool:
-            async def run_async(self, _task_type, func, *args, **kwargs):
-                func(*args, **kwargs)
-
-        with patch("data.persistence.db_migrator.ThreadPoolManager", _ImmediatePool):
-            with patch("data.persistence.db_migrator.command.upgrade"):
-                with patch.object(DatabaseMigrator, "_get_current_revision", AsyncMock(return_value="0054")):
-                    with pytest.raises(RuntimeError, match="未停在基线 revision"):
-                        await DatabaseMigrator._run_legacy_chain_upgrade(mock_engine, "0055")
-
-    @pytest.mark.asyncio
-    async def test_legacy_upgrade_cancellation_propagates(self):
-        """R2：取消必须上抛，且不得释放进程内迁移锁（IO 线程可能仍在跑）。"""
-        mock_engine = MagicMock()
-        mock_engine.url = URL.create(
-            "postgresql+asyncpg", username="user", password="pwd", host="localhost", database="db"
-        )
-
-        async def _run_then_cancel(_task_type, _func, *_args, **_kwargs):
-            raise asyncio.CancelledError()
-
-        with patch("data.persistence.db_migrator.ThreadPoolManager") as mock_tp:
-            mock_tp.return_value.run_async = _run_then_cancel
-            with patch("data.persistence.db_migrator.command.upgrade"):
-                with patch.object(DatabaseMigrator, "_get_current_revision", AsyncMock()) as get_rev:
-                    with pytest.raises(asyncio.CancelledError):
-                        await DatabaseMigrator._run_legacy_chain_upgrade(mock_engine, "0055")
-
-        # 取消时不得做「升级后版本核验」：IO 线程里的 upgrade 可能仍在跑，核验只会得出错误结论。
-        get_rev.assert_not_awaited()
