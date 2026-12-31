@@ -75,6 +75,8 @@ docs/coverage/
 
 # Test runtime helpers (auto-generated, not source code)
 sitecustomize.py
+# 例外：E2E 卡死取证探针是源码，必须入库（否则 CI 上 PYTHONPATH 钩子静默失效）
+!tests/e2e/_stack_dump/sitecustomize.py
 
 # Gemini / Local AI Assistant
 .gemini/
