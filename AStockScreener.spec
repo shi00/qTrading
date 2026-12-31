@@ -45,6 +45,11 @@ hiddenimports = [
     # 首次启动迁移阶段会报 No module named 'logging.config'（frozen 缺 stdlib 子模块）。
     "logging.config",
     "logging.handlers",
+    # 同因：alembic/env.py 是数据文件，它 import 的 data.persistence.migration_lock
+    # 只出现在该文件里（应用代码不引用），静态分析看不到 → 冻结包内缺模块，
+    # 启动期迁移报 ModuleNotFoundError: No module named 'data.persistence.migration_lock'
+    # （run 52895132730 实证）。缺它不只是冒烟失败：任何冻结包的启动期迁移都会失败。
+    "data.persistence.migration_lock",
     "flet",
     "flet_desktop",
     "flet_charts",
