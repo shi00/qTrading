@@ -47,6 +47,10 @@ $PgDatabase = "qtrading"
 $SentinelTable = "smoke_upgrade_sentinel"
 # sidecar CLI 位于安装目录 _internal\sidecars（resources/maintenance/README-maintenance.md）
 $SidecarExePath = Join-Path $AppInstallDir "_internal\sidecars\qtrading-pg-sidecar.exe"
+# app 日志目录（config.py::USER_DATA_ROOT + utils/logger.py::LOG_DIR）；迁移是否启动只看这里
+$AppLogDir = Join-Path $env:LOCALAPPDATA "AStockScreener\logs"
+# 仅用于「新版本」启动的最小 onboarding 配置（见 Enable-SmokeOnboarding）
+$SmokeConfigFile = Join-Path $env:TEMP "qtrading-smoke-onboarding.json"
 
 # ---- 工具函数 ----
 function Write-Step([string]$msg) { Write-Host "`n[STEP] $msg" -ForegroundColor Cyan }
@@ -54,6 +58,47 @@ function Write-Ok([string]$msg)   { Write-Host "  [PASS] $msg" -ForegroundColor 
 function Write-Fail([string]$msg) { Write-Host "  [FAIL] $msg" -ForegroundColor Red }
 function Assert-True([bool]$cond, [string]$msg) {
     if ($cond) { Write-Ok $msg } else { Write-Fail $msg; throw "ASSERTION FAILED: $msg" }
+}
+
+# 启动期迁移（cache_manager.init_db → Alembic）只在 onboarding 门控放行后才执行：
+# app/startup_controller.py::start() 先调 check_onboarding_needed(db_url, token,
+# llm_api_key, onboarding_complete)，为真即停在 NEED_ONBOARDING，initialize_services
+# 不会被执行。干净 runner 上既无用户配置也无 Tushare Token，旧版/新版都停在同一向导页，
+# 于是 alembic_version 永远不会出现——run 52496939236 的 9b 失败即此因（不是查询竞态：
+# 轮询 180s 期间迁移从未启动）。故给「新版本」注入一份最小 onboarding 配置放行门控，
+# 让 9b 真正断言「包内迁移链能否把空库推进到 head」。
+#
+# 只对新版本注入、旧版本不注入：v0.11.7 的迁移链 head 是 0045（D02-11 迁移合一之前），
+# 一旦旧版把该 cursor 写进库，新版按 _assert_no_orphaned_revision 会 fail-closed
+# （0045 已不在包内脚本集中）；那是另一条产品命题，不属于本冒烟脚本的判据范围。
+function Enable-SmokeOnboarding {
+    $config = [ordered]@{
+        onboarding_complete = $true
+        locale              = "zh_CN"
+        embedded_pg_enabled = $true
+    }
+    # 显式无 BOM 写入：PS 5.1 的 -Encoding UTF8 会加 BOM，app 侧 json.load 按 utf-8 读取会解析失败，
+    # 那会把「配置没生效」伪装成「迁移又没跑」，重现同一个失败。
+    $json = $config | ConvertTo-Json -Depth 4
+    [System.IO.File]::WriteAllText($SmokeConfigFile, $json, (New-Object System.Text.UTF8Encoding($false)))
+    $env:ASTOCK_CONFIG_FILE = $SmokeConfigFile
+    # check_onboarding_needed 还要求 token 非空；占位值按运行时随机生成，
+    # 不写入任何形似真实凭据的字面量（R10），也不参与真实取数。
+    if ([string]::IsNullOrEmpty($env:TS_TOKEN)) {
+        $env:TS_TOKEN = "smoke-" + [Guid]::NewGuid().ToString("N")
+    }
+    Write-Host "  [INFO] onboarding 门控已放行（ASTOCK_CONFIG_FILE=$SmokeConfigFile）"
+}
+
+# 撤回 Enable-SmokeOnboarding 注入的环境变量与临时配置：
+# 回滚腿（STEP 10）启动的旧版必须回到「无配置 → 向导页」的真实旧版用户态，
+# 否则旧版会尝试用旧链迁移 0057 的库（fail-closed，失败原因与本判据无关）。
+function Disable-SmokeOnboarding {
+    Remove-Item Env:ASTOCK_CONFIG_FILE -ErrorAction SilentlyContinue
+    Remove-Item Env:TS_TOKEN -ErrorAction SilentlyContinue
+    if (Test-Path $SmokeConfigFile) {
+        Remove-Item -Force $SmokeConfigFile -ErrorAction SilentlyContinue
+    }
 }
 
 # ready 判据 = sidecar status JSON 的 status == running 且 postgres_alive == true
@@ -196,13 +241,13 @@ function Wait-AppDatabaseReady([string]$PasswordFile, [int]$TimeoutSec = 120) {
     return $false
 }
 
-# STEP 9b 判据的前提是「新版本 app 已完成启动期 init_db 迁移」，而 sidecar ready 只代表 PG 进程健康：
-# v0.11.7 的库没有 alembic_version，新版本按 fresh 分支从 base 全量跑整套脚本需要时间。
-# run 52485659236（embedded-cpu）实证：sidecar ready 后 15s 立即查询即报
-# `relation "alembic_version" does not exist`——此时迁移仍在进行，属查询与迁移竞态；
-# 立即断言会把「迁移进行中」误判成「迁移从未发生」。故按有限时间轮询到「出现且等于包内 head」，
-# 超时仍判失败并带出末次记录值与末次错误（不吞掉真实升级缺陷）。
-function Wait-AlembicHeadReached([string]$PasswordFile, [string]$ExpectedHead, [int]$TimeoutSec = 180) {
+# STEP 9b 的前提是「新版本 app 已完成启动期 init_db 迁移」，而 sidecar ready 只代表 PG 进程健康。
+# 迁移本身耗时：空库要从 base 全量建 68 张表 + 索引，慢 runner 上可持续数十秒，此刻查询会报
+# `relation "alembic_version" does not exist`——立即断言会把「迁移进行中」误判成「从未迁移」。
+# 故按有限时间轮询到「出现且等于包内 head」，超时仍判失败并带出末次记录值与末次错误。
+# 注意：轮询只解决时间竞态；迁移「是否被启动」由 onboarding 门控决定（见 Enable-SmokeOnboarding），
+# 两者不是一回事——run 52496939236 是门控未放行，不是竞态。
+function Wait-AlembicHeadReached([string]$PasswordFile, [string]$ExpectedHead, [int]$TimeoutSec = 300) {
     $deadline = (Get-Date).AddSeconds($TimeoutSec)
     $attempts = 0
     $lastError = $null
@@ -226,6 +271,44 @@ function Wait-AlembicHeadReached([string]$PasswordFile, [string]$ExpectedHead, [
     Write-Fail "last probe error: $lastError"
     Write-EnvironmentSnapshot
     return $false
+}
+
+# 等旧版完成自己的启动期迁移：STEP 4b 用它证明「旧库确实带着旧链 cursor 进入升级」。
+# 判据是「cursor 连续 3 次轮询不变」（迁移按 revision 逐个提交，值稳定即已收敛），
+# 而不是猜某个具体 revision——升级基线是动态解析的已发布版本，其链 head 不由本脚本掌握。
+# 若旧版不支持 ASTOCK_CONFIG_FILE/TS_TOKEN（停在向导页），cursor 永不出现，这里直接判失败：
+# 否则 STEP 9b 会退化成「空库跑全新链」却仍报绿，等于把「没验证增量升级」伪装成通过。
+function Wait-OldVersionCursor([string]$PasswordFile, [int]$TimeoutSec = 300) {
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    $lastValue = $null
+    $stableCount = 0
+    while ((Get-Date) -lt $deadline) {
+        try {
+            $password = Read-PgPassword -PasswordFile $PasswordFile
+            $port = Get-PostgresPort -DataDir $PgDataDir
+            $value = Invoke-Psql -Password $password -Port $port -Sql "select version_num from alembic_version"
+        } catch {
+            $value = $null
+        }
+        if ([string]::IsNullOrEmpty($value)) {
+            $stableCount = 0
+        } elseif ($value -eq $lastValue) {
+            $stableCount++
+            if ($stableCount -ge 3) { return $value }
+        } else {
+            $lastValue = $value
+            $stableCount = 0
+        }
+        Start-Sleep -Seconds 5
+    }
+    if ([string]::IsNullOrEmpty($lastValue)) {
+        Write-Fail "旧版未在 ${TimeoutSec}s 内写入 alembic_version（启动期迁移没有发生）"
+        Write-EnvironmentSnapshot
+        return $null
+    }
+    Write-Fail "旧版 cursor 在 ${TimeoutSec}s 内未收敛，last='$lastValue'"
+    Write-EnvironmentSnapshot
+    return $null
 }
 
 # 读 sidecar 的 state.json（status / last_start_error / port / postgres_pid）做超时取证；
@@ -282,6 +365,17 @@ function Write-EnvironmentSnapshot {
         Get-Content -Path $logPath -Tail 60 | ForEach-Object { Write-Fail "  | $_" }
     } else {
         Write-Fail "sidecar.log missing ($logPath)"
+    }
+
+    # app 日志是「迁移为何没有发生」的唯一直接证据（向导页 / INIT_FAILED / 迁移异常都在这里）。
+    # run 52496939236 的失败报告只带 sidecar.log，无法判断 app 停在哪一步（PG 健康 ≠ 迁移已执行）。
+    $appLog = Join-Path $AppLogDir "latest.log"
+    if (-not (Test-Path $appLog)) { $appLog = Join-Path $AppLogDir "app.log" }
+    if (Test-Path $appLog) {
+        Write-Fail "app.log tail 80 ($appLog):"
+        Get-Content -Path $appLog -Tail 80 | ForEach-Object { Write-Fail "  | $_" }
+    } else {
+        Write-Fail "app log missing ($AppLogDir)"
     }
 
     $pgBaseDir = Split-Path -Parent $PgDataDir
@@ -465,6 +559,11 @@ try {
 
     # STEP 3: 启动旧版 qTrading，等待 sidecar ready
     Write-Step "3. Start old version & wait for sidecar ready"
+    # 旧版同样注入 onboarding 配置：让旧版把库迁到它自己的 head（v0.11.7 为 0045），
+    # 这样 STEP 9b 覆盖的是「真实增量升级」（旧链 cursor → 新版旧链补丁 → 当前链 head），
+    # 而不是「空库直接跑全新链」。旧版不支持 ASTOCK_CONFIG_FILE/TS_TOKEN 时退化为
+    # 向导页（库保持空），STEP 9b 退化为全新链校验，不会假绿（alembic_version 必须等于包内 head）。
+    Enable-SmokeOnboarding
     $proc = Start-Process -FilePath $AppExePath -PassThru
     $ready = Wait-SidecarReady
     Assert-True $ready "Sidecar ready (old version, status JSON: running + postgres_alive)"
@@ -487,6 +586,13 @@ try {
     Invoke-Psql -Password $pgPassword -Port $portBefore -Sql $sentinelInsertSql | Out-Null
     $sentinelReadBefore = Invoke-Psql -Password $pgPassword -Port $portBefore -Sql "select marker from $SentinelTable where id = 1"
     Assert-True ($sentinelReadBefore -eq $sentinel) "Synthetic sentinel committed & read back before upgrade"
+
+    # STEP 4b: 等旧版完成自己的启动期迁移，证明「旧库带着旧链 cursor 进入升级」。
+    # 少了这一步，旧版可能来不及迁移就被 STEP 5 杀掉，STEP 9b 会退化为「空库跑全新链」——
+    # 判据仍报绿，但「迁移合一前的旧库能否增量升级」根本没被验证。
+    Write-Step "4b. Wait for old version migration cursor (incremental upgrade precondition)"
+    $oldCursor = Wait-OldVersionCursor -PasswordFile $PgPasswordFile
+    Assert-True (-not ([string]::IsNullOrEmpty($oldCursor))) "Old version recorded alembic_version (rev=$oldCursor)"
 
     Assert-True (Test-Path $PgDataDir) "PGDATA dir exists before upgrade: $PgDataDir"
     Assert-True (Test-Path $PgVersionFile) "PG_VERSION exists before upgrade: $PgVersionFile"
@@ -522,6 +628,8 @@ try {
 
     # STEP 8: 启动新版本，等待真实 ready（status JSON: running + postgres_alive）
     Write-Step "8. Start new version & wait for real sidecar ready"
+    # onboarding 配置在 STEP 3 已注入且保持到本步：新版启动即执行 init_db
+    # （旧链补丁 → 当前链 head），9b 才有断言对象（详见 Enable-SmokeOnboarding）。
     $proc2 = Start-Process -FilePath $AppExePath -PassThru
     $ready2 = Wait-SidecarReady
     Assert-True $ready2 "Sidecar ready (new version, existing data, status JSON: running + postgres_alive)"
@@ -561,6 +669,8 @@ try {
     Assert-True $headReached "alembic_version matches bundled head ($expectedHead)"
 
     Stop-QtradingGraceful
+    # 候选版本判据已完成，撤回注入：回滚腿的旧版必须回到真实旧版用户态（无配置 → 向导页）。
+    Disable-SmokeOnboarding
 
     # STEP 10: 回滚腿（G4 §205：候选包 → 旧恢复包）
     # 仅证明「同一数据目录可从候选包回退到旧恢复包且业务数据不变」；
