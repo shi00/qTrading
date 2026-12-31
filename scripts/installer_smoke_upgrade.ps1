@@ -68,9 +68,13 @@ function Assert-True([bool]$cond, [string]$msg) {
 # 轮询 180s 期间迁移从未启动）。故给「新版本」注入一份最小 onboarding 配置放行门控，
 # 让 9b 真正断言「包内迁移链能否把空库推进到 head」。
 #
-# 只对新版本注入、旧版本不注入：v0.11.7 的迁移链 head 是 0045（D02-11 迁移合一之前），
-# 一旦旧版把该 cursor 写进库，新版按 _assert_no_orphaned_revision 会 fail-closed
-# （0045 已不在包内脚本集中）；那是另一条产品命题，不属于本冒烟脚本的判据范围。
+# 新旧版本都注入：v0.11.7 旧版会把库迁到它自己的 head（0045，D02-11 迁移合一之前），
+# 新版据此走「旧链补丁 → 当前链 head」的真实增量升级（见 db_migrator 的 legacy 链分支）。
+#
+# 还需同时打开 AUTO_MIGRATE=1：产品对「存量库待迁移」的默认行为是停在 NEED_UPGRADE 页
+# 等用户点确认（bootstrap 返回 error=db_upgrade_needed），不会静默迁移。冒烟要验证的是
+# 「升级链路能否走通」，故按 tests/e2e/helpers/app_launcher.py 的既有约定显式开启自动迁移；
+# 不开则新版只会停在确认页，9b 读到的仍是升级前的 0045（run 52884608009 实证）。
 function Enable-SmokeOnboarding {
     $config = [ordered]@{
         onboarding_complete = $true
@@ -87,7 +91,8 @@ function Enable-SmokeOnboarding {
     if ([string]::IsNullOrEmpty($env:TS_TOKEN)) {
         $env:TS_TOKEN = "smoke-" + [Guid]::NewGuid().ToString("N")
     }
-    Write-Host "  [INFO] onboarding 门控已放行（ASTOCK_CONFIG_FILE=$SmokeConfigFile）"
+    $env:AUTO_MIGRATE = "1"
+    Write-Host "  [INFO] onboarding 门控已放行（ASTOCK_CONFIG_FILE=$SmokeConfigFile），AUTO_MIGRATE=1"
 }
 
 # 撤回 Enable-SmokeOnboarding 注入的环境变量与临时配置：
@@ -96,6 +101,7 @@ function Enable-SmokeOnboarding {
 function Disable-SmokeOnboarding {
     Remove-Item Env:ASTOCK_CONFIG_FILE -ErrorAction SilentlyContinue
     Remove-Item Env:TS_TOKEN -ErrorAction SilentlyContinue
+    Remove-Item Env:AUTO_MIGRATE -ErrorAction SilentlyContinue
     if (Test-Path $SmokeConfigFile) {
         Remove-Item -Force $SmokeConfigFile -ErrorAction SilentlyContinue
     }
@@ -649,6 +655,10 @@ try {
     Write-Step "9b. Assert alembic_version reached the bundled head"
     $alembicVersionsDir = Join-Path $AppInstallDir "_internal\alembic\versions"
     Assert-True (Test-Path $alembicVersionsDir) "Bundled alembic scripts present: $alembicVersionsDir"
+    # D02-11：合一前的旧链必须随包分发，否则 rev=0045 的存量库无从升级（orphan fail-closed）。
+    # 单独断言，缺失时报「旧链没打包」而不是把它混进下面的 head 计算里。
+    $legacyVersionsDir = Join-Path $AppInstallDir "_internal\alembic\legacy_versions\versions"
+    Assert-True (Test-Path $legacyVersionsDir) "Bundled legacy migration chain present: $legacyVersionsDir"
     $alembicScriptFiles = @(Get-ChildItem -Path $alembicVersionsDir -Filter "*.py")
     Assert-True ($alembicScriptFiles.Count -gt 0) "Bundled alembic scripts found ($($alembicScriptFiles.Count))"
     $knownRevisions = @{}
