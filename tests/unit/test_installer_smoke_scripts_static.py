@@ -56,9 +56,10 @@ OLD_SINGLE_LAYER_WINDOWS_PGDATA = re.compile(
 # 调用运算符直接拉起 GUI 安装器/卸载器（`& $InstallerPath ...` / `& $oldInstaller ...`）
 _GUI_CALL_OPERATOR = re.compile(r"(?m)^\s*&\s*\$(?:InstallerPath|UninstallerPath|existingUninstaller|oldInstaller)\b")
 
-# 安装新版本的完整调用行：静默参数 + -PassThru（取进程对象）+ -Wait（等 GUI 结束）
+# 安装候选包的完整调用行：静默参数 + -PassThru（取进程对象）+ -Wait（等 GUI 结束）。
+# 覆盖安装冒烟会调用两次（首装 → 覆盖安装），故进程变量名由参数化断言给出。
 _INSTALLER_INVOCATION = re.compile(
-    r"(?m)^\s*\$(installerProc|upgradeInstallerProc) = Start-Process -FilePath \$InstallerPath "
+    r"(?m)^\s*\$(\w+) = Start-Process -FilePath \$(?:InstallerPath|Installer) "
     r"-ArgumentList '/SILENT', '/NORESTART' -PassThru -Wait\r?$"
 )
 
@@ -77,29 +78,32 @@ def test_gui_installers_not_invoked_via_call_operator(script_name: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("script_name", "expected_proc"),
+    ("script_name", "expected_procs"),
     [
-        ("installer_smoke_uninstall.ps1", "installerProc"),
-        ("installer_smoke_upgrade.ps1", "upgradeInstallerProc"),
+        ("installer_smoke_uninstall.ps1", ["installerProc"]),
+        # 升级冒烟统一经 Install-Package 安装（三条腿共用同一调用点，故只有一处安装调用）。
+        ("installer_smoke_upgrade.ps1", ["installerProc"]),
     ],
 )
-def test_installer_invocation_waits_and_checks_exit_code(script_name: str, expected_proc: str) -> None:
-    """安装新版本必须以 ``Start-Process -FilePath $InstallerPath ... -PassThru -Wait`` 调用并校验退出码。
+def test_installer_invocation_waits_and_checks_exit_code(script_name: str, expected_procs: list[str]) -> None:
+    """安装候选包必须以 ``Start-Process -FilePath $InstallerPath ... -PassThru -Wait`` 调用并校验退出码。
 
     强断言三项：调用行完整形态（静默参数 + ``-PassThru`` 取进程对象 + ``-Wait`` 等待）、
-    调用次数恰为 1、退出码断言引用同一进程变量。
+    调用次数与预期变量列表一致、每次退出码断言引用同一进程变量。
     """
     text = _read(script_name)
     invocations = _INSTALLER_INVOCATION.findall(text)
-    assert invocations == [expected_proc], (
+    assert invocations == expected_procs, (
         f"{script_name} 未按 `$<proc> = Start-Process -FilePath $InstallerPath "
         "-ArgumentList '/SILENT', '/NORESTART' -PassThru -Wait` 调用安装器"
         "（GUI 程序不 -Wait 会读到半解包目录，不 -PassThru 无法校验退出码）"
     )
-    assert text.count("Start-Process -FilePath $InstallerPath") == 1, (
-        f"{script_name} 安装器调用次数应为 1，实际 {text.count('Start-Process -FilePath $InstallerPath')}"
+    install_calls = len(re.findall(r"Start-Process -FilePath \$(?:InstallerPath|Installer) ", text))
+    assert install_calls == len(expected_procs), (
+        f"{script_name} 安装器调用次数应为 {len(expected_procs)}，实际 {install_calls}"
     )
-    assert f"Assert-True (${expected_proc}.ExitCode -eq 0)" in text, f"{script_name} 未校验 {expected_proc} 退出码"
+    for proc in expected_procs:
+        assert f"Assert-True (${proc}.ExitCode -eq 0)" in text, f"{script_name} 未校验 {proc} 退出码"
 
 
 def test_uninstall_script_waits_for_uninstaller() -> None:
@@ -109,12 +113,31 @@ def test_uninstall_script_waits_for_uninstaller() -> None:
     assert "($uninstallerProc.ExitCode -eq 0)" in text
 
 
-def test_upgrade_download_pattern_matches_variant_asset() -> None:
-    """升级脚本按变体精确下载旧版安装包（单 Release 含多个 embedded 资产，glob 会命中多个）。"""
+def test_upgrade_script_keeps_upgrade_capability_without_history_scripts() -> None:
+    """升级能力必须长期保留，但不得靠恢复已删除的历史迁移脚本或依赖历史发布包。"""
     text = _read("installer_smoke_upgrade.ps1")
-    assert '--pattern "AStockScreener-Setup-$OldVariant.exe"' in text
-    assert '--pattern "AStockScreener-Setup-embedded.exe"' not in text
-    assert '[string]$OldVariant = "embedded-cpu"' in text
+    # 迁移合一前的历史脚本已删除，升级腿不得再引用它。
+    assert "legacy_versions" not in text
+    for removed in ("$OldVersion", "$OldVariant", "$VerifyRollback"):
+        assert removed not in text, f"升级脚本仍残留历史基线参数 {removed}"
+    assert "[string]$InstallerPath" in text
+    assert "[switch]" not in text
+
+    # 三条腿：A 同版本覆盖安装 / B 从包内当前基线增量升级 / C 上一正式版（可选）。
+    assert "--- Leg A: same-version overwrite install ---" in text
+    assert "--- Leg B: incremental upgrade from current baseline ---" in text
+    assert "--- Leg C: upgrade from published baseline ---" in text
+
+    # 腿 B 是「后续版本基于新基线」的核心：经 alembic 把库回退到包内基线，
+    # 再由应用把基线库增量升级回 head，从而不依赖任何历史脚本即可验证升级链。
+    assert "-m alembic" in text and "downgrade" in text
+    assert "Get-BundledAlembicChain" in text
+    assert "$bundleChain.Baselines.Count -eq 1" in text
+    assert "Synthetic sentinel survived baseline upgrade unchanged" in text
+
+    # 腿 C 只在显式给定上一正式版安装包时执行，缺省跳过而不是失败。
+    assert "[string]$BaselineInstallerPath" in text
+    assert "Leg C skipped: no published baseline installer provided" in text
 
 
 def _posix(path: str) -> str:
@@ -709,16 +732,16 @@ def test_sentinel_marker_format_guard_rejects_injected_value() -> None:
 
 
 def test_upgrade_script_round_trips_sentinel_across_upgrade() -> None:
-    """升级脚本必须：写已提交哨兵 → 记录 PG 根证据 → 升级 → 读回完全一致 + PG_VERSION 未变。"""
+    """覆盖安装脚本必须：写已提交哨兵 → 记录 PG 根证据 → 覆盖安装 → 读回完全一致 + PG_VERSION 未变。"""
     text = _read("installer_smoke_upgrade.ps1")
 
     assert '$SentinelTable = "smoke_upgrade_sentinel"' in text
     assert '[Guid]::NewGuid().ToString("N")' in text
     assert _sentinel_guards_marker_format(text), (
-        "升级脚本的哨兵 marker 未做格式校验（GUID 外字符可能破坏 SQL 引号/注入）"
+        "覆盖安装脚本的哨兵 marker 未做格式校验（GUID 外字符可能破坏 SQL 引号/注入）"
     )
     assert "Assert-True ($sentinelReadBefore -eq $sentinel)" in text
-    assert "Assert-True ($sentinelAfterUpgrade -eq $sentinel)" in text
+    assert "Assert-True ($sentinelAfter -eq $sentinel)" in text
 
     # PG 根证据：升级前记录 PG_VERSION 内容、runtime\password、install psql；升级后逐项比对。
     assert "$pgVersionBefore = (Get-Content -Path $PgVersionFile -Raw).Trim()" in text
@@ -727,11 +750,11 @@ def test_upgrade_script_round_trips_sentinel_across_upgrade() -> None:
     assert "Assert-True (Test-Path $PgPasswordFile)" in text
     assert "Assert-True (Test-Path $PsqlExePath)" in text
 
-    # 结构顺序：写哨兵 → 升级安装 → 读回；顺序颠倒（先读回后升级）即为恒真伪验证。
+    # 结构顺序：写哨兵 → 覆盖安装 → 读回；顺序颠倒（先读回后安装）即为恒真伪验证。
     insert_idx = text.index("$sentinelInsertSql")
-    upgrade_idx = text.index("$upgradeInstallerProc = Start-Process -FilePath $InstallerPath")
-    readback_idx = text.index("$sentinelAfterUpgrade = Invoke-Psql")
-    assert insert_idx < upgrade_idx < readback_idx, "升级脚本必须按「写哨兵 → 升级安装 → 读回哨兵」顺序执行"
+    upgrade_idx = text.index('Install-Package -Installer $InstallerPath -Label "A5 overwrite"')
+    readback_idx = text.index("$sentinelAfter = Read-BusinessSentinel")
+    assert insert_idx < upgrade_idx < readback_idx, "升级脚本必须按「写哨兵 → 覆盖安装 → 读回哨兵」顺序执行"
 
 
 def test_wait_app_database_ready_dumps_diagnostics_on_timeout() -> None:
@@ -773,11 +796,9 @@ def test_wait_app_database_ready_rereads_password_each_attempt() -> None:
     # 轮换只报事件（attempt 序号），不打印密码本身（R9）。
     assert 'Write-Ok "password file rotated during startup (attempt $attempts)"' in body
 
-    # 调用方不得再传缓存值，且成功后应重读一次供后续 psql 使用。
-    assert "Wait-AppDatabaseReady -Password $pgPassword" not in text
-    call_site = text.index("Wait-AppDatabaseReady -PasswordFile $PgPasswordFile")
-    refresh = text.index("$pgPassword = Read-PgPassword -PasswordFile $PgPasswordFile", call_site)
-    assert call_site < refresh < text.index("$sentinelCreateSql", call_site)
+    # 调用方不得传缓存密码；写/读哨兵时各自重新读取密码文件（sidecar 每次启动都可能重写密码）。
+    assert "Wait-AppDatabaseReady -Password " not in text
+    assert text.count("$password = Read-PgPassword -PasswordFile $PgPasswordFile") >= 2
 
 
 def test_wait_app_database_ready_snapshots_environment_on_timeout() -> None:

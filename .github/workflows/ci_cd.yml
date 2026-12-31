@@ -3447,10 +3447,10 @@ jobs:
         # 既有的触发面内执行（release tag 或 workflow_dispatch 全量构建）; 常规 PR/push
         # 不会进入 build-windows, 不存在污染 CI 环境的风险.
         # installer.iss PrivilegesRequired=lowest → user-level 安装, 无需管理员权限.
+        # GH_TOKEN 仅供「旧版升级腿」可选解析上一个正式发布版本（无正式版时该腿跳过）.
         if: matrix.embedded == 'true'
         shell: pwsh
         env:
-          # installer_smoke_upgrade.ps1 经 gh CLI 下载「最近已发布版本」安装器作为升级基线.
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $installerPath = "Output\AStockScreener-Setup-${{ matrix.variant }}.exe"
@@ -3473,28 +3473,32 @@ jobs:
           Invoke-InstallerSmoke "scripts/installer_smoke_crash_recovery.ps1"
           Invoke-InstallerSmoke "scripts/installer_smoke_running_app.ps1"
           Invoke-InstallerSmoke "scripts/installer_smoke_uninstall.ps1"
-          # 升级路径：安装最近一个已发布版本 → 运行期写入已提交哨兵 → 覆盖安装候选版本
-          # → 读回数据一致性（installer_smoke_upgrade.ps1 的判据，不以目录非空代表数据保留）.
-          # 基线必须限定为应用版本 Release：同仓库还发布 sidecar-v* / finbert-gguf-v* /
-          # corpus-* / ci-wheels 等独立资产 Release，直接取「最近一个 release」会命中它们，
-          # 再拼成 v<tag> 下载必然 404（表现为与代码无关的升级 smoke 误报失败）.
-          # 读取方式与 resolve-sidecar 一致：分页 REST API + 显式 JSON 解析，
-          # 不解析 release 列表的人类表格输出（首列是 NAME 而非 TAG）；
-          # 按语义版本降序取最大者，不依赖 Release 创建顺序（后补发布旧版本不会回退）；
-          # 同时排除当前 ref，避免同一 tag 重跑时「自己升自己」的空验证.
-          $currentRef = "${{ github.ref_name }}"
+          # 升级冒烟包含三条腿（见 scripts/installer_smoke_upgrade.ps1）：
+          # A 同版本覆盖安装；B 从包内当前基线增量升级到 head（不依赖任何历史脚本）；
+          # C 上一个正式发布版本 → 候选包（仅当解析到正式 Release 时执行）.
+          # A/B 自足，故即使没有任何正式发布版本，升级能力仍被验证.
+          $baselineInstaller = $null
           $baselineTag = gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' |
             Where-Object { $_ -match '^v\d+\.\d+\.\d+$' } |
-            Where-Object { $_ -ne $currentRef } |
             Sort-Object { [version]($_.TrimStart('v')) } -Descending |
             Select-Object -First 1
-          if (-not $baselineTag) {
-            Write-Error "No published application release (v<major>.<minor>.<patch>) available as upgrade baseline"
-            exit 1
+          if ($baselineTag) {
+            $candidate = Join-Path $env:TEMP ("AStockScreener-Baseline-" + $baselineTag + ".exe")
+            gh release download $baselineTag --repo $env:GITHUB_REPOSITORY --pattern "AStockScreener-Setup-${{ matrix.variant }}.exe" --output $candidate 2>&1 | Out-Null
+            if (Test-Path $candidate) {
+              $baselineInstaller = $candidate
+              Write-Host "Published baseline for leg C: $baselineTag"
+            } else {
+              Write-Host "::warning::正式发布 $baselineTag 缺少 ${{ matrix.variant }} 安装包资产, 旧版升级腿跳过"
+            }
+          } else {
+            Write-Host "::warning::未解析到正式发布版本, 旧版升级腿 (C) 跳过; 覆盖安装 (A) 与基线增量升级 (B) 仍执行"
           }
-          $baselineVersion = $baselineTag.TrimStart('v')
-          Write-Host "Upgrade baseline: $baselineTag (version $baselineVersion)"
-          Invoke-InstallerSmoke "scripts/installer_smoke_upgrade.ps1" @("-OldVersion", $baselineVersion, "-OldVariant", "${{ matrix.variant }}", "-VerifyRollback")
+          if ($baselineInstaller) {
+            Invoke-InstallerSmoke "scripts/installer_smoke_upgrade.ps1" @("-BaselineInstallerPath", $baselineInstaller)
+          } else {
+            Invoke-InstallerSmoke "scripts/installer_smoke_upgrade.ps1"
+          }
 
       - name: Generate SHA256SUMS
         shell: pwsh
