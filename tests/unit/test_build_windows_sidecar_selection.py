@@ -296,6 +296,11 @@ def test_upgrade_smoke_runs_same_package_overwrite_install(build_job: dict[str, 
     assert "alembic/versions/0055_initial_schema_baseline.py?ref=" in script, (
         "CI 未校验基线版本是否已含当前迁移基线（会误选迁移合一前的版本）"
     )
+    # 同 tag 重跑/分支 dispatch 时不得「自己升自己」（否则退化成腿 A，验证不到跨版本升级）。
+    assert "$currentRef" in script and "$_ -ne $currentRef" in script, "CI 未排除当前 ref 作为升级基线"
+    # 基线安装包必须按矩阵变体精确下载（单个 Release 含多个 embedded 资产）。
+    assert '--pattern "AStockScreener-Setup-${{ matrix.variant }}.exe"' in script
+    assert '@("-BaselineInstallerPath", $baselineInstaller)' in script, "CI 未把基线安装包传给升级冒烟"
 
     upgrade_script = UPGRADE_SMOKE_SCRIPT.read_text(encoding="utf-8-sig")
     assert "--- Leg A: same-version overwrite install ---" in upgrade_script, "缺少同版本覆盖安装腿"

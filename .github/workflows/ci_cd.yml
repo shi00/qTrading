@@ -3478,8 +3478,11 @@ jobs:
           # C 上一个正式发布版本 → 候选包（仅当解析到正式 Release 时执行）.
           # A/B 自足，故即使没有任何正式发布版本，升级能力仍被验证.
           $baselineInstaller = $null
+          # 排除当前 ref：同一 tag 重跑时「自己升自己」会退化成腿 A，多花一次安装却验证不到跨版本升级.
+          $currentRef = "${{ github.ref_name }}"
           $candidateTags = gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' |
             Where-Object { $_ -match '^v\d+\.\d+\.\d+$' } |
+            Where-Object { $_ -ne $currentRef } |
             Sort-Object { [version]($_.TrimStart('v')) } -Descending
           # 只接受「迁移合一（D02-11）之后」的发布版本：合一前的版本库内没有 0055 基线，
           # 新版已不再为它保留升级兼容，用它作基线只会撞上 orphan fail-closed.

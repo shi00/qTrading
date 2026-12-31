@@ -415,6 +415,10 @@ function Reset-SmokeEnvironment([string]$Label) {
     if (Test-Path $PgPasswordFile) {
         Remove-Item -Force $PgPasswordFile -ErrorAction SilentlyContinue
     }
+    # 删除不得静默失败：sidecar 的 postgres 子进程可能尚未退出，占用会让 Remove-Item 失败，
+    # 下一腿就会在脏库上运行并给出误导性失败。
+    Assert-True (-not (Test-Path $PgDataDir)) "$Label PGDATA removed before next leg: $PgDataDir"
+    Assert-True (-not (Test-Path $PgPasswordFile)) "$Label runtime password file removed before next leg"
     Write-Ok "Environment cleaned ($Label)"
 }
 
@@ -508,6 +512,11 @@ function Get-BundledAlembicChain([string]$VersionsDir) {
             }
         }
     }
+    # 解析完整性 fail-closed：有脚本未被识别（单引号 / 元组 down_revision 等写法）时，
+    # heads 可能仍凑巧为 1，从而把「漏解析」伪装成「单 head」。
+    if ($knownRevisions.Count -ne $scriptFiles.Count) {
+        throw "alembic script parse incomplete: $($knownRevisions.Count)/$($scriptFiles.Count) revisions recognized under $VersionsDir"
+    }
     $heads = @($knownRevisions.Keys | Where-Object { -not $childRevisions.ContainsKey($_) })
     return [pscustomobject]@{
         ScriptCount = $scriptFiles.Count
@@ -532,6 +541,12 @@ function Invoke-AlembicDowngrade([string]$TargetRevision) {
     # 逐段拼接而非内插：密码/端口紧邻冒号，内插形态 $var: 会被解析成作用域变量。
     $dbUrl = "postgresql+asyncpg://" + $PgUsername + ":" + $encoded + "@127.0.0.1:" + $port + "/" + $PgDatabase
     $env:DATABASE_URL = $dbUrl
+    # Windows PowerShell 5.1：原生命令向 stderr 写任何内容（alembic 的 INFO 日志即写 stderr），
+    # 在 $ErrorActionPreference=Stop 下会被包成 RemoteException 直接终止脚本，即使退出码为 0。
+    # 故调用期间临时降为 Continue（输出仍被 2>&1 收集、不打印），结束后恢复，
+    # 由显式退出码断言决定成败；SilentlyContinue 会丢弃 stderr 内容，不可用。
+    $previousEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
     try {
         Push-Location $RepoRoot
         try {
@@ -541,14 +556,20 @@ function Invoke-AlembicDowngrade([string]$TargetRevision) {
             Pop-Location
         }
     } finally {
+        $ErrorActionPreference = $previousEap
         if ($null -eq $previousUrl) {
             Remove-Item Env:DATABASE_URL -ErrorAction SilentlyContinue
         } else {
             $env:DATABASE_URL = $previousUrl
         }
     }
-    $digest = ($output -join [Environment]::NewLine)
-    if (-not [string]::IsNullOrEmpty($password)) { $digest = $digest.Replace($password, "<redacted>") }
+    # 只保留尾部：alembic 正常输出可达上千行（实测 2089 行），整段打印会撑爆 CI 日志。
+    $tailLines = @($output | Select-Object -Last 40)
+    $digest = "tail 40 of $($output.Count) lines:" + [Environment]::NewLine + ($tailLines -join [Environment]::NewLine)
+    if (-not [string]::IsNullOrEmpty($password)) {
+        # 明文与 URL 编码两种形态都要替换：连接串里的密码是百分号编码形态（R9）。
+        $digest = $digest.Replace($password, "<redacted>").Replace($encoded, "<redacted>")
+    }
     if ($exitCode -ne 0) {
         Write-Fail "alembic downgrade $TargetRevision failed (exit $exitCode): $digest"
     }
@@ -600,6 +621,9 @@ function Invoke-BaselineUpgradeLeg {
     Assert-True ($baselineRev -ne $expectedHead) "Baseline $baselineRev differs from head $expectedHead (增量迁移腿有可验证的迁移步)"
     $headReached = Wait-AlembicHeadReached -PasswordFile $PgPasswordFile -ExpectedHead $expectedHead
     Assert-True $headReached "alembic_version reached bundled head ($expectedHead)"
+    # 取舍：downgrade 期间必须让应用继续运行——嵌入式 PG 由应用拉起的 sidecar 提供，
+    # 停应用等于停库。此处只改列精度（0056/0057 的 downgrade 仅还原 numeric → bigint），
+    # 冒烟环境无 Tushare token，应用无取数写入，空闲连接不持 ACCESS EXCLUSIVE 锁。
     Write-Step "B3. Roll the database back to the bundled baseline ($baselineRev)"
     Invoke-AlembicDowngrade -TargetRevision $baselineRev
     $passwordNow = Read-PgPassword -PasswordFile $PgPasswordFile

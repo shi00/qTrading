@@ -139,6 +139,17 @@ def test_upgrade_script_keeps_upgrade_capability_without_history_scripts() -> No
     assert "[string]$BaselineInstallerPath" in text
     assert "Leg C skipped: no published baseline installer provided" in text
 
+    # 腿 B 必须能在 PowerShell 5.1 下真正跑完：原生命令写 stderr 在 EAP=Stop 下会抛
+    # RemoteException（alembic 的 INFO 日志写 stderr），故调用期间必须临时降级 EAP。
+    assert '$ErrorActionPreference = "Continue"' in text, "alembic 调用未规避 PS 5.1 的 stderr 陷阱"
+    assert "$previousEap = $ErrorActionPreference" in text, "未保存并恢复 EAP，异常路径会污染后续命令"
+    # 失败输出脱敏必须同时覆盖明文与 URL 编码两种密码形态（R9）。
+    assert '.Replace($encoded, "<redacted>")' in text
+    # 迁移链解析不完整必须 fail-closed，否则「漏解析」会被伪装成「单 head」。
+    assert "alembic script parse incomplete" in text
+    # 清理失败不得静默：否则下一腿在脏库上运行并给出误导性失败。
+    assert "removed before next leg" in text
+
 
 def _posix(path: str) -> str:
     """把 Windows / POSIX 分隔符统一为 ``/``，便于跨平台断言。"""
