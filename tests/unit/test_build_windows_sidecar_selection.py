@@ -289,8 +289,13 @@ def test_upgrade_smoke_runs_same_package_overwrite_install(build_job: dict[str, 
     assert 'Invoke-InstallerSmoke "scripts/installer_smoke_upgrade.ps1"' in script, "CI 未执行升级冒烟"
     assert "-OldVersion" not in script and "-VerifyRollback" not in script, "CI 仍在传历史发布基线参数"
 
-    # 旧版升级腿为可选：解析到正式发布版本时传 -BaselineInstallerPath，否则只跑覆盖安装 + 基线增量升级。
+    # 旧版升级腿为可选：解析到「合一之后」的正式发布版本时传 -BaselineInstallerPath，
+    # 否则只跑覆盖安装 + 基线增量升级。
     assert '"-BaselineInstallerPath"' in script, "CI 未把正式发布版本作为可选升级基线"
+    # 合一前的版本没有 0055 基线，新版不再兼容；用它作基线只会 orphan fail-closed。
+    assert "alembic/versions/0055_initial_schema_baseline.py?ref=" in script, (
+        "CI 未校验基线版本是否已含当前迁移基线（会误选迁移合一前的版本）"
+    )
 
     upgrade_script = UPGRADE_SMOKE_SCRIPT.read_text(encoding="utf-8-sig")
     assert "--- Leg A: same-version overwrite install ---" in upgrade_script, "缺少同版本覆盖安装腿"
