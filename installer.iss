@@ -34,6 +34,15 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
+[InstallDelete]
+; 包内 Alembic 脚本树每次构建整体替换，必须先删旧树：覆盖安装不清理「新包已不存在的旧文件」
+; （[Files] 用 ignoreversion + recursesubdirs 只会覆盖同名文件）。实测 run 52878300156：
+; v0.11.7 → 候选包覆盖安装后 _internal\alembic\versions 里残留旧版 45 个脚本 + 新包 3 个，
+; Alembic ScriptDirectory 因此看到两条互不相连的链（head=0045 与 head=0057），
+; get_current_head() 抛 MultipleHeads，启动期迁移直接失败（INIT_FAILED），存量用户升级即不可用。
+; 目录内的脚本全部随包分发、不含用户数据，删除安全。
+Type: filesandordirs; Name: "{app}\_internal\alembic"
+
 [Files]
 ; common: 递归收集 PyInstaller 产物，排除 sidecar binary（仅 embedded variants 收集）。
 ; maintenance 脚本位于 resources/ 不在 dist/AStockScreener/ 下，无需 Excludes。

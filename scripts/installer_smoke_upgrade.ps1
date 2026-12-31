@@ -655,9 +655,12 @@ try {
     $childRevisions = @{}
     foreach ($scriptFile in $alembicScriptFiles) {
         $scriptText = Get-Content -Path $scriptFile.FullName -Raw
-        $revMatch = [regex]::Match($scriptText, '(?m)^revision\s*=\s*"([^"]+)"')
+        # 兼容两种声明形态：`revision = "0057"` 与带注解的 `revision: str = "0045"`。
+        # 只匹配前者会把旧版脚本整体漏掉，heads 计算退化为「只剩新包几个文件」而报出假单 head
+        # （run 52878300156 实证：48 个脚本只认出 3 个，掩盖了 0045/0057 双 head）。
+        $revMatch = [regex]::Match($scriptText, '(?m)^revision\s*(?::[^=\r\n]+)?=\s*"([^"]+)"')
         if ($revMatch.Success) { $knownRevisions[$revMatch.Groups[1].Value] = $true }
-        $downMatch = [regex]::Match($scriptText, '(?m)^down_revision\s*=\s*(?:"([^"]+)"|None)')
+        $downMatch = [regex]::Match($scriptText, '(?m)^down_revision\s*(?::[^=\r\n]+)?=\s*(?:"([^"]+)"|None)')
         if ($downMatch.Success -and $downMatch.Groups[1].Success) { $childRevisions[$downMatch.Groups[1].Value] = $true }
     }
     $bundleHeads = @($knownRevisions.Keys | Where-Object { -not $childRevisions.ContainsKey($_) })
